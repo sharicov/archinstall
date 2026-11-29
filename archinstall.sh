@@ -2,9 +2,9 @@
 # ──────────────────────────────────────────────────────────────────────────────
 # Arch Linux TUI installer (btrfs + zstd + subvolumes, GRUB/UEFI)
 # Run from the Arch live ISO:
-#   bash <(curl -fsSL https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/archinstall.sh)
-# Short form (make an is.gd link with alias "archx" pointing at the raw URL above):
-#   bash <(curl -sL is.gd/archx)
+#   bash <(curl -fsSL https://raw.githubusercontent.com/sharicov/archinstall/main/archinstall.sh)
+# Short form (is.gd/sharicov points at the raw URL above):
+#   bash <(curl -sL https://is.gd/sharicov)
 # Log: /tmp/archinstall.log
 # ──────────────────────────────────────────────────────────────────────────────
 set -u
@@ -23,7 +23,7 @@ done
 # Part 2 script, copied to the new user's home so you can run it after reboot (leave empty to skip):
 # NOTE: if this still contains YOUR_USER the download is skipped; the installer then looks for archpost.sh
 # next to this script, in $PWD, /root or /tmp (put it there, or use the Shell entry of the failure menu).
-POST_URL="https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/archpost.sh"
+POST_URL="https://raw.githubusercontent.com/sharicov/archinstall/main/archpost.sh"
 
 # opencode (https://github.com/anomalyco/opencode): downloaded first so you have AI help during the install.
 # Alt+F2 opens a second console; run "opencode" there (installed to ~/.opencode/bin).

@@ -3,7 +3,7 @@
 # Arch post-install (part 2). Run AFTER the first reboot, as your normal user,
 # from a terminal INSIDE the Hyprland session (log in via tuigreet first):
 #
-#   curl -fsSL https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/archpost.sh -o ~/archpost.sh && bash ~/archpost.sh
+#   curl -fsSL https://raw.githubusercontent.com/sharicov/archinstall/main/archpost.sh -o ~/archpost.sh && bash ~/archpost.sh
 #
 # Unattended by default (AUTO=1): no menus, GPU auto-detected, every step that is not done yet runs.
 # Run with  --ask  to get the menus back.
@@ -28,6 +28,7 @@ command -v yay >/dev/null || { echo "yay not found (install it first)."; exit 1;
 # ollama/ollama-rocm 0.40.17-1 on Arch were mismatched (ROCm backend needs libggml-base.so.1) -> CPU fallback.
 # If the backend is broken, this version is installed from the Arch archive and pinned in IgnorePkg.
 OLLAMA_PIN="0.40.14-1"
+LLM_FILES=(chat_web.py index.html)   # files of sharicov/web_chat_ollama copied to ~/llm (add more names here)
 MODELS="qwen3.5:9b qwen3-coder"   # space-separated tags from ollama.com/library
 
 # unattended yay: no diff/clean/edit prompts, build deps removed automatically
@@ -41,6 +42,7 @@ caelestia|Caelestia: CLI, hypr-user.lua, caelestia install, hypr link|on
 containers|Docker: Portainer + Open WebUI|on
 ollama|Pull Ollama models + GPU check|on
 playwright|playwright install firefox|on
+llm|Copy the web_chat_ollama files (chat_web.py, index.html) to ~/llm|on
 opencode|Install opencode (AI CLI for fixing the OS)|on
 plugins|Caelestia shell plugins (right after caelestia install, same session)|on'
 
@@ -423,6 +425,31 @@ step_ollama() {
   fi
 }
 
+step_llm() {
+  # copies the listed files of https://github.com/sharicov/web_chat_ollama into ~/llm
+  local tmp d=$HOME/llm f n=0 miss=0
+  command -v git >/dev/null || sudo pacman -S --needed --noconfirm git
+  tmp=$(mktemp -d)
+  git clone --depth 1 https://github.com/sharicov/web_chat_ollama "$tmp/repo"
+  mkdir -p "$d"
+  for f in "${LLM_FILES[@]}"; do
+    if [[ ! -f $tmp/repo/$f ]]; then echo "   MISSING in the repository: $f"; miss=$((miss + 1)); continue; fi
+    [[ -e $d/$f ]] && cp -p "$d/$f" "$d/$f.bak.$(date +%s)"
+    cp --preserve=mode "$tmp/repo/$f" "$d/$f"
+    echo "   -> $d/$f"
+    n=$((n + 1))
+  done
+  chmod +x "$d"/*.sh 2>/dev/null || true
+  # tell about repo files that are not in LLM_FILES, so nothing is forgotten silently
+  for f in "$tmp"/repo/*; do
+    [[ -f $f ]] || continue
+    [[ " ${LLM_FILES[*]} " == *" ${f##*/} "* ]] || echo "   not copied (not in LLM_FILES): ${f##*/}"
+  done
+  rm -rf "$tmp"
+  echo "$n file(s) copied to $d"
+  (( miss == 0 ))
+}
+
 step_playwright() { playwright install firefox; }
 
 step_opencode() {
@@ -451,12 +478,13 @@ step_plugins() {
 
 # ─────────────────────────────── run ──────────────────────────────────────────
 C_B=$'\e[1;36m' C_R=$'\e[1;31m' C_G=$'\e[1;32m' C_Y=$'\e[1;33m' C_0=$'\e[0m'
-ORDER=(gpu services ollamagpu snapper caelestia plugins containers ollama playwright opencode)
+ORDER=(gpu services ollamagpu snapper caelestia plugins containers ollama llm playwright opencode)
 declare -A TITLE=(
   [gpu]="Graphics drivers + Ollama backend"      [services]="Starting and enabling services"
   [ollamagpu]="Ollama GPU access + diagnostics"  [snapper]="Btrfs snapshots (snapper + snap-pac)"
   [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"
   [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
+  [llm]="web_chat_ollama scripts -> ~/llm"
   [opencode]="opencode AI CLI"                   [plugins]="Caelestia shell plugins")
 
 fix_shell() {
