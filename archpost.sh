@@ -5,11 +5,15 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/archpost.sh -o ~/archpost.sh && bash ~/archpost.sh
 #
+# Unattended by default (AUTO=1): no menus, GPU auto-detected, every step that is not done yet runs.
+# Run with  --ask  to get the menus back.
+# If a step fails you get a menu: shell / opencode to fix it, then retry, skip or abort.
 # Resumable: finished steps are remembered in ~/.local/state/archpost.done.
-# Caelestia needs two passes: run once, log out and back in to the Caelestia
-# shell, then run the same command again to finish the plugin step.
+# Caelestia: "caelestia install" runs first, then the plugin step in the same session
+# (caelestia-shell is replaced by caelestia-shell-plugins-git and the new shell is loaded at once).
 # ──────────────────────────────────────────────────────────────────────────────
 set -u
+AUTO=1; [[ ${1:-} == --ask ]] && AUTO=0
 chmod +x "$0" 2>/dev/null || true
 [[ $EUID -ne 0 ]] || { echo "Run as your normal user, not root."; exit 1; }
 STATE=$HOME/.local/state/archpost.done
@@ -24,7 +28,10 @@ command -v yay >/dev/null || { echo "yay not found (install it first)."; exit 1;
 # ollama/ollama-rocm 0.40.17-1 on Arch were mismatched (ROCm backend needs libggml-base.so.1) -> CPU fallback.
 # If the backend is broken, this version is installed from the Arch archive and pinned in IgnorePkg.
 OLLAMA_PIN="0.40.14-1"
-MODELS="qwen3.8:27b qwen2.5:14b"   # space-separated tags from ollama.com/library
+MODELS="qwen3.5:9b qwen3-coder"   # space-separated tags from ollama.com/library
+
+# unattended yay: no diff/clean/edit prompts, build deps removed automatically
+YAY_OPTS=(--noconfirm --answerclean None --answerdiff None --answeredit None --answerupgrade None --removemake)
 
 STEP_LIST='gpu|Graphics drivers + Ollama backend (NVIDIA / Radeon / Intel / auto)|on
 services|Start and enable services|on
@@ -35,7 +42,7 @@ containers|Docker: Portainer + Open WebUI|on
 ollama|Pull Ollama models + GPU check|on
 playwright|playwright install firefox|on
 opencode|Install opencode (AI CLI for fixing the OS)|on
-plugins|Caelestia shell plugins (your manual 3 commands; 2nd pass)|on'
+plugins|Caelestia shell plugins (right after caelestia install, same session)|on'
 
 SVC_LIST='sshd|SSH server|on
 qemu-guest-agent|QEMU guest agent|on
@@ -78,9 +85,6 @@ init_sel "$SVC_LIST" SVC
 
 done_before() { grep -qx "$1" "$STATE"; }
 for k in "${!STEP[@]}"; do done_before "$k" && STEP[$k]=off; done
-CAEL_PRE=0; done_before caelestia && CAEL_PRE=1
-# plugin step only makes sense on the second pass
-[[ $CAEL_PRE == 0 ]] && STEP[plugins]=off
 
 dlg() { dialog "$@" 2>&1 >/dev/tty; }
 msg() { dialog --msgbox "$1" 10 66 >/dev/tty; }
@@ -133,19 +137,47 @@ pick() {  # pick "Title" "data" ARRAYNAME
   while read -r k; do [[ -n $k ]] && S[$k]=on; done <<<"$out"
 }
 
-# ─────────────────────────────── TUI ──────────────────────────────────────────
-pick "Post-install steps (done steps are off by default)" "$STEP_LIST" STEP || exit 0
+# ─────────────────────────────── TUI / auto ───────────────────────────────────
+nvidia_is_legacy() {  # Pascal/Maxwell and older (PCI device id below 0x1e00) need the 580xx driver
+  local d id
+  for d in "${PCI_SYSFS:-/sys/bus/pci/devices}"/*; do
+    [[ -r $d/vendor && $(<"$d/vendor") == 0x10de && -r $d/class && $(<"$d/class") == 0x03* ]] || continue
+    id=$(<"$d/device"); (( 16#${id#0x} < 16#1e00 )) && return 0
+  done
+  return 1
+}
+
+auto_gpu() {  # unattended GPU choice
+  local det c="" data
+  det=$(detect_gpu)
+  case $det in amd) c=radeon ;; nvidia) c=nvidia ;; intel) c=intel ;; *) return 1 ;; esac
+  GPU_LEGACY=0
+  if [[ $c == nvidia ]] && nvidia_is_legacy; then c=nvidia_legacy; GPU_LEGACY=1; fi
+  local -n D="GPU_$c"; data=$D
+  GSEL=(); init_sel "$data" GSEL
+  GPU_VENDOR=${c%%_*}
+  echo "$GPU_VENDOR" > "$GPU_STATE"
+  echo "GPU detected automatically: $c"
+}
+
+
 WRITE_HYPR=0
-if [[ ${STEP[gpu]} == on ]]; then choose_gpu || STEP[gpu]=off; fi
-if [[ ${STEP[services]} == on ]]; then pick "Services to enable and start now" "$SVC_LIST" SVC || exit 0; fi
-if [[ ${STEP[caelestia]} == on ]]; then
-  dialog --yesno "Write ~/.config/caelestia/hypr-user.lua (your keyboard layouts, monitors, workspaces)?\n\nAn existing file is backed up." 10 64 >/dev/tty && WRITE_HYPR=1
-fi
-if [[ ${STEP[ollama]} == on ]]; then
-  MODELS=$(dlg --title "Ollama models" --inputbox "Models to pull (space-separated):" 8 60 "$MODELS") || exit 0
-fi
-if [[ ${STEP[plugins]} == on ]]; then
-  dialog --yesno "Plugin step: are you logged into the Caelestia shell session right now?" 7 60 >/dev/tty || STEP[plugins]=off
+if (( AUTO )); then
+  echo "Unattended mode (run with --ask for menus)."
+  if [[ ${STEP[gpu]} == on ]] && ! auto_gpu; then
+    echo "No NVIDIA/AMD/Intel GPU detected (virtual GPU?): graphics step skipped."; STEP[gpu]=off
+  fi
+  [[ ${STEP[caelestia]} == on ]] && WRITE_HYPR=1
+else
+  pick "Post-install steps (done steps are off by default)" "$STEP_LIST" STEP || exit 0
+  if [[ ${STEP[gpu]} == on ]]; then choose_gpu || STEP[gpu]=off; fi
+  if [[ ${STEP[services]} == on ]]; then pick "Services to enable and start now" "$SVC_LIST" SVC || exit 0; fi
+  if [[ ${STEP[caelestia]} == on ]]; then
+    dialog --yesno "Write ~/.config/caelestia/hypr-user.lua (your keyboard layouts, monitors, workspaces)?\n\nAn existing file is backed up." 10 64 >/dev/tty && WRITE_HYPR=1
+  fi
+  if [[ ${STEP[ollama]} == on ]]; then
+    MODELS=$(dlg --title "Ollama models" --inputbox "Models to pull (space-separated):" 8 60 "$MODELS") || exit 0
+  fi
 fi
 clear
 
@@ -174,14 +206,28 @@ ollama_backend_fix() {
 }
 
 step_services() {
-  local u
+  local u f
   for u in "${!SVC[@]}"; do
     [[ ${SVC[$u]} == on ]] || continue
-    if systemctl cat "$u" &>/dev/null; then
-      sudo systemctl enable --now "$u" || echo "   warning: could not enable/start $u"
-    else
-      echo "   skip $u (not installed)"
+    if ! systemctl cat "$u" &>/dev/null; then echo "   skip $u (not installed)"; continue; fi
+    f=$(systemctl show -p FragmentPath --value "$u" 2>/dev/null || true)
+    if [[ -n $f ]] && ! grep -q '^\[Install\]' "$f"; then
+      # no [Install] section: "systemctl enable" cannot work. Such units are started on demand
+      # (udev, socket, D-Bus), so only start them when what they need is present.
+      echo "   $u has no [Install] section: not enabling it"
+      case $u in
+        qemu-guest-agent|qemu-guest-agent.service)
+          if [[ -e /dev/virtio-ports/org.qemu.guest_agent.0 ]]; then
+            sudo systemctl start "$u" || echo "   warning: could not start $u"
+          else
+            echo "   no guest-agent channel in this machine (org.qemu.guest_agent.0 missing), so it cannot start."
+            echo "   In the VM settings add the QEMU guest agent channel, then reboot: udev starts it by itself."
+          fi ;;
+        *) sudo systemctl start "$u" || echo "   warning: could not start $u" ;;
+      esac
+      continue
     fi
+    sudo systemctl enable --now "$u" || echo "   warning: could not enable/start $u"
   done
 }
 
@@ -194,7 +240,7 @@ step_gpu() {
     old=$(pacman -Qq | grep -E '^ollama(-cuda|-rocm|-vulkan)?$' || true)
     [[ -z $old ]] || sudo pacman -Rdd --noconfirm $old
   fi
-  yay -S --needed --noconfirm --answerclean None --answerdiff None "${pk[@]}"
+  yay -S --needed "${YAY_OPTS[@]}" "${pk[@]}"
   if [[ $GPU_VENDOR == nvidia ]]; then
     printf 'options nvidia_drm modeset=1 fbdev=1\n' | sudo tee /etc/modprobe.d/nvidia.conf >/dev/null
     echo "NVIDIA: reboot before using the driver (the Hyprland session needs it loaded)."
@@ -247,7 +293,7 @@ step_ollamagpu() {
 }
 
 step_snapper() {
-  yay -S --needed --noconfirm snapper snap-pac
+  yay -S --needed "${YAY_OPTS[@]}" snapper snap-pac
   if sudo snapper list-configs | grep -q '^root'; then echo "root config already exists"; return 0; fi
   # standard procedure when /.snapshots is already a separate subvolume (@snapshots)
   mountpoint -q /.snapshots && sudo umount /.snapshots
@@ -263,7 +309,7 @@ step_snapper() {
 
 step_caelestia() {
   [[ -n ${WAYLAND_DISPLAY:-} ]] || { echo "Run this from a terminal inside the Hyprland session."; exit 1; }
-  yay -S --needed --noconfirm caelestia-cli
+  yay -S --needed "${YAY_OPTS[@]}" caelestia-cli
   if [[ $WRITE_HYPR == 1 ]]; then
     local f=$HOME/.config/caelestia/hypr-user.lua
     mkdir -p "${f%/*}"
@@ -338,7 +384,8 @@ EOF
   fi
 
   sudo pacman -Syu --noconfirm   # keep Qt/quickshell in sync before AUR builds
-  caelestia install
+  # unattended: answer any question of the installer with "y" (the group never fails the pipeline)
+  { yes y 2>/dev/null || true; } | caelestia install
 
   local H=$HOME/.config/hypr T=$HOME/.local/state/caelestia/dots/hypr
   [[ -d $T ]] || { echo "Missing $T (did caelestia install finish?)"; exit 1; }
@@ -364,46 +411,103 @@ step_containers() {
 
 step_ollama() {
   systemctl is-active --quiet ollama || sudo systemctl enable --now ollama
-  local i m last=""
+  local i m first=""
   for i in {1..30}; do curl -fs http://127.0.0.1:11434 >/dev/null && break; sleep 1; done
-  for m in $MODELS; do ollama pull "$m"; last=$m; done
-  if [[ -n $last ]]; then
-    echo "--- loading $last to check GPU use (PROCESSOR column should say GPU)"
-    ollama run "$last" "Reply with OK" >/dev/null || true
+  for m in $MODELS; do ollama pull "$m"; [[ -n $first ]] || first=$m; done
+  if [[ -n $first ]]; then
+    echo "--- loading $first to check GPU use (PROCESSOR column should say GPU)"
+    ollama run "$first" "Reply with OK" >/dev/null || true
     ollama ps
-    echo "Note: a ~17 GB model cannot fit fully into 16 GB VRAM, so a GPU/CPU split is normal there."
-    echo "      A 14B model should show 100% GPU."
+    echo "Note: big models (qwen3-coder is ~19 GB) cannot fit fully into 16 GB VRAM, so a GPU/CPU split is normal there."
+    echo "      A 9B model should show 100% GPU."
   fi
 }
 
 step_playwright() { playwright install firefox; }
 
 step_opencode() {
-  curl -fsSL https://opencode.ai/install | bash
+  if command -v opencode >/dev/null || [[ -x $HOME/.opencode/bin/opencode ]]; then
+    echo "opencode is already installed."
+  else
+    curl -fsSL https://opencode.ai/v2/install | bash || yay -S --needed "${YAY_OPTS[@]}" opencode
+  fi
   command -v fish >/dev/null && fish -c "fish_add_path $HOME/.opencode/bin" || true
 }
 
 step_plugins() {
-  # exactly your manual sequence, run interactively (accept removals when asked)
+  # Runs in the same session right after "caelestia install" (no logout needed).
+  [[ -n ${WAYLAND_DISPLAY:-} ]] || { echo "Run this from a terminal inside the Hyprland session."; exit 1; }
+  command -v caelestia >/dev/null || { echo "caelestia is not installed: run the caelestia step first."; exit 1; }
   sudo snapper -c root create -d "before caelestia plugins" 2>/dev/null || true
-  if pacman -Q caelestia-shell-debug &>/dev/null; then sudo pacman -R caelestia-shell-debug; fi
-  yay -S caelestia-shell-plugins-git
-  caelestia shell -d && caelestia-shell -k
+  # caelestia-shell-plugins-git conflicts with caelestia-shell. A --noconfirm build would answer the
+  # "remove caelestia-shell?" prompt with No, so remove it first (-Rdd: ignore dependents such as the meta package).
+  if pacman -Q caelestia-shell-debug &>/dev/null; then sudo pacman -Rdd --noconfirm caelestia-shell-debug; fi
+  if pacman -Q caelestia-shell &>/dev/null; then sudo pacman -Rdd --noconfirm caelestia-shell; fi
+  yay -S "${YAY_OPTS[@]}" caelestia-shell-plugins-git
+  # load the new shell right away: stop the old one, then start the new one detached
+  caelestia shell -k || true
+  caelestia shell -d
 }
 
 # ─────────────────────────────── run ──────────────────────────────────────────
+C_B=$'\e[1;36m' C_R=$'\e[1;31m' C_G=$'\e[1;32m' C_Y=$'\e[1;33m' C_0=$'\e[0m'
+ORDER=(gpu services ollamagpu snapper caelestia plugins containers ollama playwright opencode)
+declare -A TITLE=(
+  [gpu]="Graphics drivers + Ollama backend"      [services]="Starting and enabling services"
+  [ollamagpu]="Ollama GPU access + diagnostics"  [snapper]="Btrfs snapshots (snapper + snap-pac)"
+  [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"
+  [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
+  [opencode]="opencode AI CLI"                   [plugins]="Caelestia shell plugins")
+
+fix_shell() {
+  printf '\n%sShell: fix the problem, then type  exit  to return to this menu.%s\n' "$C_Y" "$C_0"
+  PS1='(archpost fix) \w $ ' bash --noprofile --norc -i || true
+}
+
+fix_opencode() {
+  export PATH="$HOME/.opencode/bin:$PATH"
+  command -v opencode >/dev/null || ( set -e; step_opencode ) || true
+  command -v opencode >/dev/null || { echo "opencode is not available."; return 0; }
+  printf '\n%sopencode: log in to a provider first (/connect). Suggested message:%s\n' "$C_Y" "$C_0"
+  echo "  The Arch post-install step \"$CUR\" failed. Read the output, find the cause and fix it."
+  ( cd "$HOME" && opencode ) || true
+}
+
+fail_menu() {  # 0 retry, 1 skip, 2 abort
+  local c
+  printf '\n%s!!! STEP FAILED: %s%s\n' "$C_R" "$CUR" "$C_0"
+  while true; do
+    printf '\n  [r] retry   [s] shell   [o] opencode (AI help)   [k] skip step   [a] abort\n  choose (Enter = retry): '
+    read -r -n1 c </dev/tty || c=a; echo
+    case ${c:-r} in
+      r|R) return 0 ;; s|S) fix_shell ;; o|O) fix_opencode ;; k|K) return 1 ;; a|A) return 2 ;;
+    esac
+  done
+}
+
 declare -a RESULT=()
-for id in gpu services ollamagpu snapper caelestia containers ollama playwright opencode plugins; do
+total=0; for id in "${ORDER[@]}"; do [[ ${STEP[$id]} == on ]] && total=$((total + 1)); done
+n=0 ABORT=0 CUR=""
+for id in "${ORDER[@]}"; do
   [[ ${STEP[$id]} == on ]] || continue
-  echo; echo "════════ $id ════════"
-  ( set -eEuo pipefail; "step_$id" ); rc=$?
-  if ((rc == 0)); then echo "$id" >> "$STATE"; RESULT+=("OK    $id"); else RESULT+=("FAIL  $id"); fi
+  n=$((n + 1)); CUR=${TITLE[$id]}
+  while true; do
+    printf '\n%s══════════════════════════════════════════════════════════════════════\n' "$C_B"
+    printf '  STEP %d/%d: %s\n' "$n" "$total" "$CUR"
+    printf '══════════════════════════════════════════════════════════════════════%s\n' "$C_0"
+    ( set -eEuo pipefail; "step_$id" ); rc=$?
+    if ((rc == 0)); then echo "$id" >> "$STATE"; RESULT+=("OK    $id"); printf '%s✔ done: %s%s\n' "$C_G" "$CUR" "$C_0"; break; fi
+    fail_menu; act=$?
+    case $act in
+      0) echo "Retrying: $CUR" ;;
+      1) RESULT+=("SKIP  $id"); break ;;
+      *) RESULT+=("FAIL  $id"); ABORT=1; break ;;
+    esac
+  done
+  ((ABORT)) && break
 done
 
 echo; echo "════════ Summary ════════"
 printf '%s\n' "${RESULT[@]}"
-if done_before caelestia && ! done_before plugins; then
-  echo
-  echo "NEXT: log out and back in so the Caelestia shell starts, then run this script again"
-  echo "      to finish the plugin step. Failed steps can be retried the same way."
-fi
+echo
+echo "Skipped or failed steps are retried by running this script again."
