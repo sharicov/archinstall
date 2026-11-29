@@ -525,6 +525,14 @@ run_install() {
     $CH runuser -l "$USERNAME" -c 'cd ~ && rm -rf yay-bin && git clone https://aur.archlinux.org/yay-bin.git && cd yay-bin && makepkg -si --noconfirm && cd .. && rm -rf yay-bin'
   fi
 
+  # Audio stack first, with pipewire-jack named explicitly. Otherwise a package such as qemu-full pulls in
+  # jack2 (the default provider under --noconfirm), which conflicts with pipewire-jack and aborts the
+  # whole transaction with "conflicting dependencies".
+  if [[ ${PSEL[pipewire-jack]:-off} == on ]]; then
+    echo "==> Audio stack (pipewire-jack before everything else)"
+    $CH pacman -S --needed --noconfirm pipewire pipewire-pulse pipewire-jack wireplumber
+  fi
+
   if ((${#pk[@]})); then
     echo "==> Installing ${#pk[@]} packages"
     if [[ ${OSEL[yay]} == on ]]; then
