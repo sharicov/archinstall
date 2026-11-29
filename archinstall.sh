@@ -28,6 +28,9 @@ POST_URL="https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/archpost.sh
 # the Arch Linux Archive and pinned in IgnorePkg. Unpin when a fixed build lands.
 OLLAMA_PIN="0.40.14-1"
 
+# GPU-specific packages (Vulkan driver, amdgpu_top, Ollama backend, NVIDIA drivers...) are installed by
+# archpost.sh after the first boot, where you choose NVIDIA / Radeon / Intel or automatic detection.
+
 # Always installed by pacstrap (not selectable):
 BASE_PKGS="base linux linux-firmware btrfs-progs grub efibootmgr grub-btrfs inotify-tools pacman-contrib networkmanager vim nano sudo git base-devel openssh os-prober ntfs-3g"
 
@@ -39,9 +42,7 @@ declare -A CAT_TITLE=(
 declare -A CAT_PKGS
 CAT_PKGS[vm]='qemu-guest-agent|QEMU guest agent (for Unraid/KVM)|on'
 CAT_PKGS[gfx]='mesa|Mesa|on
-vulkan-radeon|AMD Vulkan driver|on
 lib32-mesa|Mesa 32-bit|on
-lib32-vulkan-radeon|AMD Vulkan 32-bit|on
 pipewire|PipeWire|on
 pipewire-pulse|PipeWire PulseAudio|on
 pipewire-jack|PipeWire JACK (avoids jack2)|on
@@ -54,8 +55,7 @@ firefox|Firefox|on
 greetd|Login manager|on
 greetd-tuigreet|TUI greeter for greetd|on
 caelestia-cli|Caelestia CLI (AUR)|off'
-CAT_PKGS[mon]='amdgpu_top|AMD GPU monitor|on
-nvtop|GPU top|on
+CAT_PKGS[mon]='nvtop|GPU top|on
 btop|btop|on
 glances|glances|on
 ncdu|Disk usage|on
@@ -97,10 +97,7 @@ gptfdisk|gdisk/sgdisk|on
 gparted|GParted|on
 testdisk|TestDisk|on
 ddrescue|ddrescue|on'
-CAT_PKGS[virt]='ollama-rocm|Ollama (ROCm)|on
-rocm-hip-runtime|ROCm HIP runtime (GPU compute)|on
-rocminfo|ROCm device info (diagnostics)|on
-docker|Docker|on
+CAT_PKGS[virt]='docker|Docker|on
 docker-compose|Docker Compose|on
 qemu-full|QEMU|on
 libvirt|libvirt|on
@@ -622,7 +619,7 @@ if ((rc == 0)); then
 Detach the ISO, then reboot.
 Services are enabled and will start on first boot.
 After logging into Hyprland, run: bash ~/archpost.sh
-(Caelestia, snapper, containers, Ollama model)." 12 62 >/dev/tty
+(GPU drivers + Ollama backend, Caelestia, snapper, containers)." 12 62 >/dev/tty
   dialog --yesno "Reboot now?" 6 24 >/dev/tty && reboot
 else
   echo "Install failed (exit $rc). Log: $LOG"
