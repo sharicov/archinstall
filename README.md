@@ -1,93 +1,54 @@
 # Archinstall
 
-A resumable, two-phase Bash installer for Arch Linux that builds a btrfs/GRUB/UEFI system and then installs an opinionated desktop, AI, virtualization, and container stack.
+A two-phase, resumable Bash installer for Arch Linux. `archinstall.sh` configures a UEFI/Btrfs system from the official live ISO, and `archpost.sh` performs GPU, desktop, AI, container, snapshot, and AUR setup after the first reboot.
 
-The project is designed for bare-metal or virtual machines, and was tested with an AMD GPU passed through to an Unraid/KVM virtual machine. The base installer is interactive, destructive by design, and intended to be run from the official Arch Linux live ISO.
-
-## What it installs
-
-### Initial installation (`archinstall.sh`)
-
-The live-ISO installer provides a `dialog`-based setup screen for:
-
-- Target disk selection
-- Hostname, timezone, and locale
-- Normal user and passwords
-- Package categories
-- System services
-- Optional system behavior
-- Final review and explicit data-erasure confirmation
-
-It creates:
-
-- A GPT partition table
-- A 1 GiB EFI System Partition
-- A Btrfs root partition
-- Zstd-compressed subvolumes for root, home, logs, snapshots, packages, Docker, Ollama, and libvirt
-- A GRUB UEFI installation
-- A wheel-enabled normal user
-- The selected desktop, GPU, virtualization, file, network, monitoring, game, and AI packages
-- A clean Arch base with the selected system services enabled
-- `~/archpost.sh` for post-reboot setup
-
-### Post-installation (`archpost.sh`)
-
-After the first reboot and login, the post-install script presents another checklist. It can configure:
-
-- SSH, QEMU guest agent, TRIM, pacman cache cleanup, Docker, libvirt, Ollama, and snapshot services
-- Btrfs snapshots with Snapper and snap-pac
-- Hyprland and the Caelestia shell
-- US, Russian, and Israeli keyboard layouts
-- Dual-monitor and workspace rules
-- XWayland primary-monitor behavior
-- Ollama with ROCm GPU access and AMD GPU diagnostics
-- Ollama models
-- Docker, Portainer, and Open WebUI containers
-- Playwright Firefox support
-- the OpenCode AI CLI
-- Caelestia shell plugins
-
-Completed steps are recorded in `~/.local/state/archpost.done`, so rerunning the script does not repeat completed work.
+> **Warning:** `archinstall.sh` can permanently erase or resize a disk. Back up your data and review every confirmation before continuing.
 
 ## Files
 
-```text
-archinstall.sh   Interactive live-ISO installer for base Arch and the desktop stack
-archpost.sh      Resumable post-reboot package and system configuration
-README.md        Installation overview and instructions
-```
+| File | Purpose |
+|---|---|
+| `archinstall.sh` | Interactive live-ISO installer for the disk layout, base system, packages, services, and options |
+| `archpost.sh` | Interactive post-reboot setup that tracks completed steps and can resume where it stopped |
+| `README.md` | Usage and configuration documentation |
 
-There are no compiled artifacts or separate source directories.
+## Two-phase workflow
 
-## Requirements
+1. Boot an Arch Linux live ISO in UEFI mode.
+2. Run `archinstall.sh` as `root`.
+3. Choose a disk and install mode, system settings, user, packages, services, and options.
+4. Reboot into the new system.
+5. Log in and run `archpost.sh` as the normal user inside a Hyprland session.
+6. Add GPU-specific drivers/backends and optional post-install components through the post-install checklist.
 
-### Base installation
+## Phase 1: live-ISO installation
 
-- An official Arch Linux live ISO
-- UEFI firmware/boot mode
-- Internet access
-- At least one target disk that can be erased
-- A KVM/VM or physical machine with its firmware configured
-- GPU passthrough if using Ollama and the AMD GPU stack
+### Requirements
 
-The installer requires the live environment to run as `root`. It uses `pacman`, `dialog`, `sgdisk`, Btrfs tools, `grub-install`, `grub-mkconfig`, `pacstrap`, and `arch-chroot`.
+- Official Arch Linux live ISO
+- UEFI firmware and `/sys/firmware/efi`
+- Network access to `archlinux.org`
+- `root` privileges in the live environment
+- At least 18 GiB available for the Arch installation, with 16 GiB for the root partition and 1 GiB for EFI plus spare space
+- A disk that can be erased or resized, or sufficient existing free GPT space
 
-The script refuses to run unless:
+The installer installs required utilities automatically (`dialog`, `ntfs-3g`, `parted`, and `gptfdisk`) and logs output to `/tmp/archinstall.log`.
 
-- It is running as root
-- `/sys/firmware/efi` exists
-- The network can reach `archlinux.org`
+### Disk selection modes
 
-## Disk layout
+The disk menu supports:
 
-The installer erases the selected disk and creates:
+- **Use free space:** adds the EFI and Btrfs partitions to the largest free GPT block; existing partitions are left in place.
+- **Shrink a partition:** resizes one supported NTFS, ext2/3/4, or Btrfs partition, then uses the contiguous recovered space. The partition table and filesystem are only changed when installation starts.
+- **Erase the whole disk:** runs a wipe, clears the partition table, and creates a fresh GPT layout.
 
-```text
-partition 1   1 GiB   EFI System Partition
-partition 2   rest    Btrfs root
-```
+For each mode, the installer asks for an Arch root size of at least 16 GiB and adds a 1 GiB EFI partition. The target disk's live-ISO source disk is hidden from the list.
 
-The Btrfs partition contains these subvolumes:
+The shrink mode creates `/tmp/partition-table-before.dump` as a partition-table backup. Resizing can still destroy data if interrupted, so a separate verified backup is strongly recommended.
+
+### Filesystem layout
+
+The EFI partition is formatted as FAT32. The Btrfs root partition contains:
 
 | Subvolume | Mount point |
 |---|---|
@@ -100,162 +61,200 @@ The Btrfs partition contains these subvolumes:
 | `@ollama` | `/var/lib/ollama` |
 | `@libvirt` | `/var/lib/libvirt` |
 
-Root and mounted subvolumes use `noatime,compress=zstd:1,space_cache=v2`. The `/var/lib/libvirt` subvolume uses chattr `+C` for copy-on-write compatibility.
+Mounted subvolumes use `noatime,compress=zstd:1,space_cache=v2`. The libvirt subvolume has copy-on-write disabled with `chattr +C`.
 
-> **Warning:** The installer asks for final confirmation but always wipes the disk selected at the end of the interactive setup. Back up all data before continuing.
+### Base system
 
-## Package selection
+Before optional packages, the installer always pacstraps:
 
-The base package set is always installed and includes Linux, firmware, Btrfs tools, GRUB, EFI tools, NetworkManager, Vim, Nano, sudo, Git, base-devel, and OpenSSH.
+- Linux, firmware, and Btrfs tools
+- GRUB, EFI support, `grub-btrfs`, and OS probing support
+- NetworkManager, SSH, Vim, Nano, sudo, Git, and base-devel
+- NTFS support
 
-Optional package categories include:
+It then:
 
-- VM guest support
-- Mesa and AMD Vulkan drivers
-- PipeWire audio
-- Hyprland, Fish, Kitty, Firefox, greetd, and tuigreet
-- AMD and general GPU monitoring
-- Gaming tools and performance helpers
-- File managers and archive utilities
-- NFS, SMB/CIFS, and SSHFS
-- Btrfs, disk, filesystem, and recovery utilities
-- Ollama/ROCm, Docker, QEMU, libvirt, virt-manager, and Playwright
+- Creates the host timezone, locale, hostname, and normal wheel user
+- Sets the normal user's and optionally the root user's passwords
+- Optionally enables the multilib repository
+- Updates pacman packages
+- Installs GRUB and generates `/boot/grub/grub.cfg`
+- Installs yay from the AUR when selected
+- Enables selected systemd services
+- Temporarily grants passwordless sudo to the normal user only while building AUR packages
+- Copies the installation log to `~/archinstall.log`
+- Downloads `archpost.sh` into `~/archpost.sh` when `POST_URL` is configured
 
-Most categories are enabled by default. Each category and individual package can be changed through the installer menus.
+### Optional package categories
 
-## Installing
+The live installer provides these selectable package categories:
 
-1. Download the Arch Linux ISO and boot it in UEFI mode.
-2. Connect to the network.
-3. Start the installer:
+- VM guest: QEMU guest agent
+- Graphics and audio: Mesa, 32-bit Mesa, PipeWire, PulseAudio compatibility, JACK compatibility, and WirePlumber
+- Desktop and login: Hyprland, Hyprland portal, Fish, Kitty, Firefox, greetd, tuigreet, and optionally Caelestia CLI
+- Monitoring: nvtop, btop, glances, ncdu, duf, Mission Center, and lm-sensors
+- Gaming: GameMode, Gamescope, MangoHud, GOverlay, Joystick Wake, and umu-launcher
+- Files and archives: COSMIC Files, GVFS, SMB/NFS GVFS support, Midnight Commander, unzip, 7-Zip, unrar, and udiskie
+- Network filesystems: NFS utilities, CIFS/SMB, smbclient, and SSHFS
+- Filesystem tools: Btrfs Assistant, compsize, deduplication, downgrade, XFS/F2FS/exFAT/NTFS/FAT tools, GParted, TestDisk, and ddrescue
+- Containers, virtualization, and AI: Docker, Docker Compose, QEMU, libvirt, virt-manager, DNSMasq, OVMF, SWTPM, and Python Playwright
 
-```bash
-bash <(curl -sL is.gd/sharicov)
-```
+Package, service, and option lists are defined as `name|description|on/off` entries near the top of `archinstall.sh`; most entries default to `on`.
 
-The script is also commonly retrievable through:
+### Base options
+
+- Enable multilib
+- Install yay
+- Install a removable GRUB EFI entry
+- Enable OS Prober
+- Mask sleep, suspend, hibernate, and hybrid-sleep targets
+- Use Fish as the normal user's login shell
+- Write greetd/tuigreet configuration for Hyprland
+- Add the normal user to `render`, `video`, `docker`, and `libvirt`
+- Configure the Ollama data directory and `render`/`video` access
+
+### Download and run
+
+Download and run the live installer directly:
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/sharicov/archinstall/main/archinstall.sh)
 ```
 
-4. Select the disk, system settings, user, packages, services, and options.
-5. Review the summary and confirm the disk-erasure warning.
-6. Wait for the installation to complete.
-7. Remove the ISO and reboot when prompted.
+A short URL may be used only if it has been created by the maintainer and points to this raw script.
 
-The script logs installation output to `/tmp/archinstall.log` and copies it to `~/archinstall.log` in the new system.
+## Phase 2: post-install setup
 
-## Post-install setup
+The phase 2 script must run as the normal user, not `root`, with sudo access, inside a Hyprland session for the Caelestia step.
 
-After the first reboot:
-
-1. Log in through greetd/tuigreet if that option was enabled.
-2. Open a terminal inside the Hyprland session.
-3. Make and run the post-install script:
-
-```bash
-chmod +x archpost.sh
-./archpost.sh
-```
-
-It can also be downloaded and run directly:
+Download and run it:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sharicov/archinstall/main/archpost.sh -o ~/archpost.sh
 bash ~/archpost.sh
 ```
 
-The post-install script refuses to run as root and needs sudo access.
-
-### Resumability
-
-Finished steps are stored in:
+The script installs `dialog` and `lua`, requires yay, and maintains completed steps in:
 
 ```text
 ~/.local/state/archpost.done
+~/.local/state/archpost.gpu
 ```
 
-On later runs, completed steps are unchecked by default. Failed or skipped steps can be selected again.
+After a successful step, its ID is appended to `archpost.done`. Rerunning the script reloads completed steps as unchecked, allowing failed or skipped steps to be retried. The script reports `OK` or `FAIL` for every selected step.
 
-Caelestia installation may require two passes:
+### Post-install checklist
 
-1. Run the script once and install the shell.
-2. Log out and back into Hyprland.
-3. Run the script again to install shell plugins.
+- **GPU:** detect or manually choose NVIDIA, AMD Radeon, Intel, or automatic GPU setup
+- **Services:** enable and start selected services now
+- **Ollama GPU access:** configure Ollama users/groups, systemd GPU access, and vendor diagnostics
+- **Snapper:** create and configure the Btrfs `root` snapshot configuration
+- **Caelestia:** install the CLI and shell, write optional Hyprland Lua configuration, and link Hypr dotfiles
+- **Containers:** start Portainer and Open WebUI
+- **Ollama:** pull selected models and run a GPU-use check
+- **Playwright:** install Firefox support
+- **OpenCode:** run the official installer
+- **Plugins:** remove the debug package, install shell plugins, and launch the shell/plugin commands
 
-## Ollama and AMD GPU configuration
+The plugin step is offered only after the Caelestia step has completed in a previous run.
 
-If Ollama/ROCm is selected, the scripts:
+### GPU support
 
-- Add `ollama` to the `render` and `video` groups
-- Add those groups as supplementary Ollama service groups
-- Enable and restart the Ollama systemd service
-- Check `/dev/kfd` and `/dev/dri`
-- Inspect AMD ROCm agent information with `rocminfo`
-- Detect broken Ollama/ROCm package combinations
-- Temporarily pin known-compatible Ollama packages
-- Pull the models selected through the post-install interface
-- Run a short inference request and display `ollama ps`
+#### AMD Radeon
 
-The post-install defaults are:
+Installs the selected Radeon packages, including Vulkan, 32-bit Vulkan, `amdgpu_top`, ROCm, and Ollama ROCm support. The GPU step can repair the Ollama/ROCm package mismatch by installing known-compatible package versions from the Arch Linux Archive and adding `ollama` and `ollama-rocm` to `IgnorePkg`.
+
+The post-install Ollama step:
+
+- Adds `ollama` to `render` and `video`
+- Adds supplementary `render` and `video` groups to the Ollama systemd service
+- Restarts Ollama
+- Checks `/dev/kfd` and `/dev/dri`
+- Runs `rocminfo` and inspects Ollama discovery logs
+
+#### NVIDIA
+
+For Turing (GTX 16xx / RTX 20xx) or newer cards, it offers `nvidia-open`, NVIDIA utilities, 32-bit utilities, settings, and Ollama CUDA packages. Older cards use legacy 580xx packages and prebuilt Ollama CUDA 12 packages. It writes `nvidia_drm modeset=1 fbdev=1` to `/etc/modprobe.d/nvidia.conf` and instructs the user to reboot before checking NVIDIA use.
+
+#### Intel
+
+It offers Intel Vulkan, 32-bit Vulkan, media, GPU tools, and the Ollama Vulkan backend. It enables `OLLAMA_VULKAN=1` in a systemd drop-in.
+
+GPU detection checks PCI vendor data and prefers a `boot_vga` display adapter. If detection finds nothing, the script asks for manual selection.
+
+### Ollama models
+
+The default model prompt is:
 
 ```text
-qwen3.8:27b
-qwen2.5:14b
+qwen3.8:27b qwen2.5:14b
 ```
 
-The scripts include a workaround for an Ollama/ROCm package mismatch that could otherwise make Ollama silently fall back to CPU. Package versions are pinned with `IgnorePkg` until a corrected package build is available.
+Enter a space-separated list of Ollama tags. The script pulls each model, loads the last model with a short prompt, and displays `ollama ps` so the `PROCESSOR` column can be checked. VRAM-limited or larger models may use a CPU/GPU split.
 
-## Containers
+The Ollama package mismatch workaround is not permanent by default: the script advises removing `ollama ollama-rocm` from `IgnorePkg` after Arch publishes a fixed compatible package set.
 
-The post-install container step starts:
+### Snapper and Btrfs snapshots
 
-- **Portainer** at `https://localhost:9443`
-- **Open WebUI** at `http://localhost:8080`
+The Snapper step:
 
-Open WebUI is configured to connect to Ollama at `http://127.0.0.1:11434`.
+- Installs `snapper` and `snap-pac`
+- Creates a Snapper `root` configuration if none exists
+- Recreates `/.snapshots` from the `@snapshots` subvolume
+- Remounts snapshot storage
+- Sets permissions to `750`
+- Enables `snapper-timeline.timer` and `snapper-cleanup.timer`
 
-The containers are named `portainer` and `open-webui` and use restart policies. Portainer mounts `/var/run/docker.sock`; Open WebUI uses Docker volume `open-webui`.
+The `grub-btrfsd` service is in the selectable post-install service list. The plugin step creates a snapshot named `before caelestia plugins` before changing Caelestia plugin packages.
 
-## Btrfs snapshots
+### Caelestia and Hyprland
 
-The post-install script creates a Snapper `root` configuration when no root configuration exists.
+The Caelestia step requires `WAYLAND_DISPLAY` to be present. It:
 
-It:
+- Installs `caelestia-cli`
+- Optionally writes `~/.config/caelestia/hypr-user.lua`, preserving an existing file as a timestamped backup
+- Validates the Lua file with `luac`
+- Synchronizes the system with `pacman -Syu`
+- Runs `caelestia install`
+- Replaces `~/.config/hypr` with a symlink to the installed Caelestia dotfiles when needed
 
-- Installs Snapper and snap-pac
-- Moves or recreates `/.snapshots`
-- Remounts the snapshots subvolume
-- Enables snapshot timeline and cleanup timers
-- Adds Btrfs snapshots to the GRUB menu through the installed `grub-btrfsd` service
+The generated Lua configuration is hardware-specific:
 
-The plugin step also creates a manual snapshot named `before caelestia plugins` before changing the shell packages.
+- Keyboard layouts: US, Russian phonetic, and Israeli/Hebrew
+- Layout switching: Alt+Shift
+- 4K monitor: `HDMI-A-1`, `3840x2160@60`, position `0x0`
+- Ultrawide monitor: `DP-1`, `2560x1080@75`, position `3840x1080`
+- Workspace 1 and 2 monitor/rule settings
+- XWayland primary output set to `HDMI-A-1` through `xrandr`
+- Middle-click paste enabled
+- Resize-on-border enabled
 
-## Caelestia and Hyprland
+Edit `step_caelestia()` before running if your monitors or layouts differ.
 
-The script can back up an existing `~/.config/caelestia/hypr-user.lua`, create a new Lua configuration, validate it with `luac`, and install Caelestia.
+Caelestia may require two runs:
 
-The generated configuration includes:
+1. Run the script and finish the Caelestia step.
+2. Log out and back in so Caelestia starts as the shell.
+3. Run the script again; the plugin step is then available.
 
-- US, Russian phonetic, and Hebrew keyboard layouts
-- Alt+Shift layout switching
-- A 4K HDMI monitor
-- A 2560×1080 DisplayPort monitor
-- Workspace-to-monitor rules
-- XWayland primary-display behavior
-- Middle-mouse paste
-- Resizable window borders
+The plugin step removes `caelestia-shell-debug` if present, installs `caelestia-shell-plugins-git`, disables the shell with `caelestia shell -d`, and kills the shell with `caelestia-shell -k`.
 
-It also replaces `~/.config/hypr` with a symlink to the Hyprland dotfiles installed by Caelestia unless the path is already linked correctly.
+### Containers
 
-## Customizing the scripts
+The container step starts:
 
-Edit the `EDIT YOUR DEFAULTS HERE` sections before running the scripts.
+- **Portainer**: `https://localhost:9443`
+- **Open WebUI**: `http://localhost:8080`
+
+Containers use restart policies and named Docker volumes where appropriate. Portainer mounts `/var/run/docker.sock`; Open WebUI uses host networking and is configured with `OLLAMA_BASE_URL=http://127.0.0.1:11434`.
+
+The Docker daemon and Docker packages must be present; if Docker is accessible only through sudo, the script uses `sudo docker`.
+
+## Customization
+
+Edit the `EDIT YOUR DEFAULTS HERE` sections near the beginning of both scripts.
 
 ### `archinstall.sh`
-
-Important variables include:
 
 ```bash
 POST_URL="https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/archpost.sh"
@@ -265,36 +264,43 @@ TZ_NAME="UTC"
 LOCALE="en_US.UTF-8"
 ```
 
-Package, service, and option defaults are defined by `CAT_PKGS`, `SVC_LIST`, and `OPT_LIST`.
+Set `POST_URL` to the raw URL of this repository's `archpost.sh`. For the repository itself, use:
 
-The current default `POST_URL` is a placeholder, so replace `YOUR_USER/YOUR_REPO` before distribution or set it to the raw URL of this repository's `archpost.sh`.
+```bash
+POST_URL="https://raw.githubusercontent.com/sharicov/archinstall/main/archpost.sh"
+```
+
+Package categories, services, and options are declared in `CAT_PKGS`, `SVC_LIST`, and `OPT_LIST`.
 
 ### `archpost.sh`
-
-Important defaults include:
 
 ```bash
 OLLAMA_PIN="0.40.14-1"
 MODELS="qwen3.8:27b qwen2.5:14b"
 ```
 
-The Caelestia monitor and workspace settings are embedded in `step_caelestia()` and can be edited before running the script.
+GPU package choices are in `GPU_radeon`, `GPU_nvidia`, `GPU_nvidia_legacy`, and `GPU_intel`. Post-install steps and services are in `STEP_LIST` and `SVC_LIST`. Hardware-specific monitor and workspace settings are in `step_caelestia()`.
 
-## Based on
+## Logs and recovery
 
-- [Arch Linux installation guide](https://sharicov.github.io/manuals/#Arch%20Linux%20part%201%20install%20in%20cli%20by%20claude%20from%20scratch%20in%20Unraid%20VM%20-%20btrfs%2C%20GRUB%2C%206900XT%20passthrough%20install%20v5)
-- [Post-install packages guide](https://sharicov.github.io/manuals/#Arch%20Linux%20part%202%20install%20packages%20by%20claude%20%20-%20packages%2C%20Ollama%2C%20Docker%2C%20Hyprland%20and%20GPU%20switch%20v9%20-30min)
+- Live-ISO installation: `/tmp/archinstall.log`
+- Copy of the live install log: `~/archinstall.log` in the new system
+- Completed phase 2 steps: `~/.local/state/archpost.done`
+- Selected GPU family: `~/.local/state/archpost.gpu`
+
+Phase 2 failures do not stop later steps; rerun the script and reselect failed work. Ollama, GPU, package, and systemd output should be checked before relying on the affected feature.
 
 ## Important notes
 
-- Running `archinstall.sh` permanently erases the selected disk.
-- The installer is optimized for a particular VM/GPU configuration and may require hardware-specific adjustment.
-- GPU passthrough must be configured in the hypervisor before installation.
-- Package versions and AUR package behavior can change after publication.
-- Use an up-to-date live ISO and inspect both scripts before running them.
-- The post-install script uses a sudo keepalive loop and should be run interactively as the normal user.
-- Btrfs and snapshot behavior should be tested before relying on it for data recovery.
+- Review the scripts before running them on real or multi-boot hardware.
+- UEFI mode is required; BIOS/CSM installations are not supported by this installer.
+- Free-space installation requires a GPT disk and a sufficiently large free block.
+- Shrink mode only supports NTFS, ext2/3/4, and Btrfs partitions.
+- GPU passthrough must be configured in the hypervisor before booting an accelerated virtual machine.
+- NVIDIA and Intel support is implemented in the post-install script; the live installer does not install vendor GPU packages by default.
+- Package names and AUR behavior can change on rolling-release Arch Linux.
+- Keep snapshots and backups separate; snapshots do not replace verified external backups.
 
 ## License
 
-No license file is currently included. Add a license before distributing or modifying this project for public use.
+No license file is currently included. Add a license before redistributing or claiming modification rights for the project.
