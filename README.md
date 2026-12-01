@@ -2,6 +2,8 @@
 
 An unattended, menu-driven **Arch Linux installer** (UEFI, btrfs + zstd, GRUB) with a Hyprland / Caelestia desktop and a local-AI toolbox (Ollama, Open WebUI, opencode).
 
+isharicov claude
+
 Two scripts, two phases:
 
 | Phase | Script | Where it runs |
