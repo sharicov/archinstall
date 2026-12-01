@@ -176,13 +176,19 @@ command -v yay >/dev/null || { echo "yay not found (install it first)."; exit 1;
 # If the backend is broken, this version is installed from the Arch archive and pinned in IgnorePkg.
 OLLAMA_PIN="0.40.14-1"
 LLM_FILES=(chat_web.py index.html)   # files of sharicov/web_chat_ollama copied to ~/llm (add more names here)
-# Answers for "caelestia install", typed in order, \n = Enter. Empty = ask interactively.
-# Prompts: 1 "press Enter to continue" -> Enter | 2 "Back up the config directory? [Y/n]" -> n
-#          3 "Components to enable?" -> Enter | 4 "Package to clean build?" -> Enter | 5 "Diffs to show?" -> Enter
-#          6 "Remove make dependencies after install [y/N]" -> y | 7 "Import?" (PGP keys) -> y
-#          8 "Proceed with installation? [Y/n]" -> y | 9 same prompt, second time -> y
-# If it ever asks something else, the step fails and you can retry it by hand.
-CAELESTIA_ANSWERS='\nn\n\n\n\ny\ny\ny\ny\n'
+# "caelestia install" is answered by reading its prompts: whenever the output matches a pattern below
+# (regex, case-insensitive) the answer is sent ('' = just Enter). Prompts that match nothing are left to you:
+# type your answer in the same window. Patterns are checked in the order the text appears.
+CAELESTIA_RULES=(
+  'press enter|enter to continue'  ''     # first prompt
+  'back up the config'             'n'    # Back up the config directory? [Y/n]
+  'components to enable'           ''
+  'clean ?build'                   ''     # Package(s) to cleanBuild?
+  'diffs to show'                  ''
+  'remove make dependencies'       'y'    # Remove make dependencies after install [y/N]
+  'import\?'                       'y'    # PGP keys
+  'proceed with installation'      ''     # asked twice (or more): Enter every time
+)
 MODELS="qwen3.5:9b qwen3-coder"   # space-separated tags from ollama.com/library
 
 # unattended yay: no diff/clean/edit prompts, build deps removed automatically
@@ -490,6 +496,67 @@ step_snapper() {
   sudo snapper -c root list
 }
 
+# Runs "caelestia install" in a pty and answers prompts by matching the text it prints (see CAELESTIA_RULES).
+caelestia_install_auto() {
+  local PY
+  PY=$(cat <<'PYEOF'
+import fcntl, os, pty, re, select, sys, termios, tty
+args = sys.argv[1:]
+rules = [(re.compile(args[i], re.I), args[i + 1]) for i in range(0, len(args), 2)]
+ansi = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07')
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp("caelestia", ["caelestia", "install"])
+try:
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
+except Exception:
+    pass
+tty_in = sys.stdin.isatty()
+old = None
+if tty_in:
+    old = termios.tcgetattr(0)
+    tty.setcbreak(0)          # your keystrokes go straight to the installer
+buf = ""
+watch_stdin = tty_in
+try:
+    while True:
+        r, _, _ = select.select([fd] + ([0] if watch_stdin else []), [], [])
+        if fd in r:
+            try:
+                data = os.read(fd, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            os.write(1, data)
+            buf = (buf + ansi.sub("", data.decode(errors="ignore")))[-4000:]
+            while True:
+                best = None
+                for rx, ans in rules:
+                    m = rx.search(buf)
+                    if m and (best is None or m.start() < best[0].start()):
+                        best = (m, ans)
+                if not best:
+                    break
+                os.write(fd, (best[1] + "\r").encode())
+                buf = buf[best[0].end():]
+        if 0 in r:
+            d = os.read(0, 1024)
+            if d:
+                os.write(fd, d)
+            else:
+                watch_stdin = False
+finally:
+    if old:
+        termios.tcsetattr(0, termios.TCSADRAIN, old)
+_, status = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(status))
+PYEOF
+)
+  echo "   (known prompts are answered automatically; type here to answer anything else)"
+  python3 -c "$PY" "${CAELESTIA_RULES[@]}"
+}
+
 step_caelestia() {
   [[ -n ${WAYLAND_DISPLAY:-} ]] || { echo "Run this from a terminal inside the Hyprland session."; exit 1; }
   yay -S --needed "${YAY_OPTS[@]}" caelestia-cli
@@ -567,10 +634,7 @@ EOF
   fi
 
   sudo pacman -Syu --noconfirm   # keep Qt/quickshell in sync before AUR builds
-  # Empty CAELESTIA_ANSWERS (top of the script) = interactive. Otherwise the text is typed into the installer,
-  # one \n per Enter, in the order of the prompts.
-  if [[ -n $CAELESTIA_ANSWERS ]]; then printf '%b' "$CAELESTIA_ANSWERS" | caelestia install
-  else caelestia install; fi
+  caelestia_install_auto
 
   local H=$HOME/.config/hypr T=$HOME/.local/state/caelestia/dots/hypr
   [[ -d $T ]] || { echo "Missing $T (did caelestia install finish?)"; exit 1; }
