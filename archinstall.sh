@@ -38,7 +38,7 @@ OLLAMA_PIN="0.40.14-1"
 # archpost.sh after the first boot, where you choose NVIDIA / Radeon / Intel or automatic detection.
 
 # Always installed by pacstrap (not selectable):
-BASE_PKGS="base linux linux-firmware btrfs-progs grub efibootmgr grub-btrfs inotify-tools pacman-contrib networkmanager vim nano sudo git base-devel openssh os-prober ntfs-3g"
+BASE_PKGS="base linux linux-firmware btrfs-progs grub efibootmgr grub-btrfs inotify-tools pacman-contrib networkmanager iwd wpa_supplicant iw wireless_tools wireless-regdb dialog vim nano sudo git base-devel openssh os-prober ntfs-3g"
 
 PKG_CATS=(vm gfx desktop mon game files netfs fs virt)
 declare -A CAT_TITLE=(
@@ -114,6 +114,7 @@ swtpm|swtpm|on
 python-playwright|Playwright|on'
 
 SVC_LIST='NetworkManager|Networking (keep this on)|on
+iwd|Wi-Fi daemon: iwctl, also used by NetworkManager|on
 sshd|SSH server|on
 qemu-guest-agent|QEMU guest agent|on
 fstrim.timer|Weekly TRIM|on
@@ -761,7 +762,8 @@ st_config() {
   sed -i -E '/^OPTIONS=/ s/(^|[ (])!?debug/\1!debug/' /mnt/etc/makepkg.conf
   $CH pacman -Syu --noconfirm
 
-  # temporary passwordless sudo for the unattended AUR builds (removed in the last stage)
+  # temporary passwordless sudo for the unattended AUR builds and the unattended first-login post-install;
+  # archpost.sh removes it when it finishes (or is cancelled)
   echo "$USERNAME ALL=(ALL) NOPASSWD: ALL" > /mnt/etc/sudoers.d/99-installer-tmp
   chmod 440 /mnt/etc/sudoers.d/99-installer-tmp
 }
@@ -836,15 +838,41 @@ st_post() {
   local g
   mount_target
   if [[ ${OSEL[greetcfg]} == on && ${PSEL[greetd]:-off} == on ]]; then
-    local cmd="start-hyprland"; [[ -x /mnt/usr/bin/start-hyprland ]] || cmd="Hyprland"
     cat > /mnt/etc/greetd/config.toml <<EOF
 [terminal]
 vt = 1
 
 [default_session]
-command = "tuigreet --remember --cmd $cmd"
+command = "tuigreet --remember --cmd /usr/local/bin/archpost-session"
 user = "greeter"
 EOF
+  fi
+  # Session wrapper: starts Hyprland; on the first login it also opens a terminal running archpost.sh
+  mkdir -p /mnt/usr/local/bin
+  cat > /mnt/usr/local/bin/archpost-session <<'WRAP'
+#!/bin/bash
+if [[ -e $HOME/.local/state/archpost.pending && -f $HOME/archpost.sh ]]; then
+  (
+    for _ in $(seq 1 90); do
+      sock=$(ls "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | grep -v '\.lock$' | head -n1)
+      [[ -n $sock ]] && break
+      sleep 1
+    done
+    [[ -n ${sock:-} ]] || exit 0
+    sleep 4
+    export WAYLAND_DISPLAY=${sock##*/}
+    for t in kitty foot alacritty; do command -v "$t" >/dev/null && term=$t && break; done
+    [[ -n ${term:-} ]] || exit 0
+    exec "$term" bash -c 'bash ~/archpost.sh --firstrun; echo; read -rp "Press Enter to close this window " _'
+  ) >/dev/null 2>&1 &
+fi
+if command -v start-hyprland >/dev/null; then exec start-hyprland; else exec Hyprland; fi
+WRAP
+  chmod 755 /mnt/usr/local/bin/archpost-session
+  if [[ ${SSEL[iwd]:-off} == on ]]; then
+    # NetworkManager drives Wi-Fi through iwd (iwctl keeps working); only when iwd.service is enabled
+    mkdir -p /mnt/etc/NetworkManager/conf.d
+    printf '[device]\nwifi.backend=iwd\n' > /mnt/etc/NetworkManager/conf.d/wifi_backend.conf
   fi
   if [[ ${OSEL[groups]} == on ]]; then
     for g in render video docker libvirt; do
@@ -890,12 +918,31 @@ st_services() {
 st_final() {
   local home=/mnt/home/$USERNAME
   mount_target
-  rm -f /mnt/etc/sudoers.d/99-installer-tmp
   if [[ -s /tmp/archpost.sh ]]; then
     install -m 755 /tmp/archpost.sh "$home/archpost.sh"
     $CH chown "$USERNAME:$USERNAME" "/home/$USERNAME/archpost.sh"
     [[ -s $home/archpost.sh ]] || { echo "archpost.sh was not saved to $home"; exit 1; }
     echo "Part 2 saved to ~/archpost.sh"
+    # first login: the greetd session wrapper opens a terminal with archpost.sh --firstrun; these hooks cover
+    # logins that do not go through greetd (they start it from the first terminal). All need the marker below.
+    mkdir -p "$home/.local/state" "$home/.config/fish/conf.d"
+    touch "$home/.local/state/archpost.pending"
+    if ! grep -q archpost-autostart "$home/.bashrc" 2>/dev/null; then
+      cat >> "$home/.bashrc" <<'HOOK'
+
+# archpost-autostart: first terminal in the desktop session starts the post-install (marker removed when done)
+if [[ $- == *i* && -n ${WAYLAND_DISPLAY:-} && -e ~/.local/state/archpost.pending && -f ~/archpost.sh ]]; then
+  bash ~/archpost.sh --firstrun
+fi
+HOOK
+    fi
+    cat > "$home/.config/fish/conf.d/archpost-autostart.fish" <<'HOOK'
+# archpost-autostart: first terminal in the desktop session starts the post-install (marker removed when done)
+if status is-interactive; and set -q WAYLAND_DISPLAY; and test -e ~/.local/state/archpost.pending; and test -f ~/archpost.sh
+    bash ~/archpost.sh --firstrun
+end
+HOOK
+    $CH chown -R "$USERNAME:$USERNAME" "/home/$USERNAME/.local" "/home/$USERNAME/.config" "/home/$USERNAME/.bashrc"
   else
     echo "archpost.sh is missing (/tmp/archpost.sh). Put it there, then retry this stage."
     exit 1
@@ -931,9 +978,9 @@ run_install
 rc=$?
 if (( rc == 0 )); then
   if [[ ${OSEL[autoreboot]} == on ]]; then
-    dialog --title "Installation finished" --pause "Detach the ISO.\nAfter login in Hyprland run:  bash ~/archpost.sh\n(GPU drivers, Ollama models, Caelestia, snapper, containers)\n\nRebooting automatically; Cancel to stay in the live system." 14 70 15 >/dev/tty && reboot
+    dialog --title "Installation finished" --pause "Detach the ISO.\nLog in after the reboot: the post-install starts by itself in a terminal (30 s countdown; Wi-Fi menu if offline).\n\nRebooting automatically; Cancel to stay in the live system." 14 70 15 >/dev/tty && reboot
   else
-    dialog --msgbox "Installation finished.\n\nDetach the ISO, then reboot.\nAfter logging into Hyprland, run: bash ~/archpost.sh\n(GPU drivers + Ollama backend, Caelestia, snapper, containers)." 12 62 >/dev/tty
+    dialog --msgbox "Installation finished.\n\nDetach the ISO, then reboot.\nAfter you log in, the post-install starts by itself in a terminal\n(30 s countdown, Wi-Fi menu if offline). Manual start: bash ~/archpost.sh" 12 62 >/dev/tty
     dialog --yesno "Reboot now?" 6 24 >/dev/tty && reboot
   fi
 else

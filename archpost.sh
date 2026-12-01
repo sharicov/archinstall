@@ -8,20 +8,167 @@
 # Unattended by default (AUTO=1): no menus, GPU auto-detected, every step that is not done yet runs.
 # Run with  --ask  to get the menus back.
 # If a step fails you get a menu: shell / opencode to fix it, then retry, skip or abort.
+# Network: checked before every step; if it is down the script tries to recover, then shows a Wi-Fi menu.
+# First login: started automatically by the installer (--firstrun): 30 s countdown (Enter = now, c = cancel)
+# when online, otherwise the Wi-Fi menu first.
 # Resumable: finished steps are remembered in ~/.local/state/archpost.done.
 # Caelestia: "caelestia install" runs first, then the plugin step in the same session
 # (caelestia-shell is replaced by caelestia-shell-plugins-git and the new shell is loaded at once).
 # ──────────────────────────────────────────────────────────────────────────────
 set -u
-AUTO=1; [[ ${1:-} == --ask ]] && AUTO=0
+AUTO=1 FIRSTRUN=0
+for a in "$@"; do case $a in --ask) AUTO=0 ;; --firstrun) FIRSTRUN=1 ;; esac; done
 chmod +x "$0" 2>/dev/null || true
 [[ $EUID -ne 0 ]] || { echo "Run as your normal user, not root."; exit 1; }
 STATE=$HOME/.local/state/archpost.done
 mkdir -p "${STATE%/*}"; touch "$STATE"
+C_B=$'\e[1;36m' C_R=$'\e[1;31m' C_G=$'\e[1;32m' C_Y=$'\e[1;33m' C_0=$'\e[0m'
+
+# one instance at a time (the lock lives in the runtime dir, so it disappears at logout/reboot)
+LOCK=${XDG_RUNTIME_DIR:-/tmp}/archpost.lock
+mkdir "$LOCK" 2>/dev/null || { echo "archpost is already running (lock: $LOCK)."; exit 0; }
+KEEP_PENDING=0   # 1 = a reboot is needed first: keep the autostart marker (and passwordless sudo) for the next login
+cleanup() {
+  if (( ! KEEP_PENDING )); then
+    sudo -n rm -f /etc/sudoers.d/99-installer-tmp 2>/dev/null   # temporary passwordless sudo from the installer
+    rm -f "$HOME/.local/state/archpost.pending"                 # first-login autostart marker
+  fi
+  rmdir "$LOCK" 2>/dev/null
+}
+trap cleanup EXIT
 
 sudo -v || exit 1
 ( while true; do sudo -n true; sleep 50; kill -0 "$$" 2>/dev/null || exit; done ) &
-sudo pacman -S --needed --noconfirm dialog lua >/dev/null
+
+# ── network: check, recover, Wi-Fi TUI ──
+online() { getent hosts archlinux.org >/dev/null 2>&1 && curl -fsI --max-time 8 https://archlinux.org >/dev/null 2>&1; }
+
+net_recover() {
+  echo "Network check failed, trying to recover ..."
+  if ! ping -c1 -W3 1.1.1.1 >/dev/null 2>&1; then
+    # no IP connectivity at all: libvirt's virbr0 may have taken over the subnet of the real network
+    if ip link show virbr0 >/dev/null 2>&1 && command -v virsh >/dev/null; then
+      echo "  stopping the default libvirt network (virbr0 can collide with the LAN subnet)"
+      sudo virsh net-destroy default >/dev/null 2>&1 || true
+    fi
+    sudo systemctl restart NetworkManager || true
+    sleep 6
+    # wired adapters (e.g. a USB network adapter) that NetworkManager left disconnected
+    local d
+    for d in $(nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null | awk -F: '$2=="ethernet" && $3!="connected"{print $1}'); do
+      echo "  bringing up $d"; sudo nmcli device connect "$d" >/dev/null 2>&1 || true
+    done
+    sleep 5
+  fi
+  if ping -c1 -W3 1.1.1.1 >/dev/null 2>&1 && ! getent hosts archlinux.org >/dev/null 2>&1; then
+    echo "  IP works but DNS does not: falling back to public DNS servers"
+    [[ -L /etc/resolv.conf ]] || printf 'nameserver 1.1.1.1\nnameserver 9.9.9.9\n' | sudo tee /etc/resolv.conf >/dev/null
+  fi
+  online
+}
+
+wifi_tui() {  # returns 0 once the internet works
+  command -v nmcli >/dev/null || { echo "NetworkManager (nmcli) is missing."; return 1; }
+  command -v dialog >/dev/null || { nmtui connect; online; return; }
+  sudo rfkill unblock wifi 2>/dev/null || true
+  nmcli radio wifi on 2>/dev/null || true
+  local dev sig sec ssid pw pick hidden i
+  local -a nets items args
+  local -A secs
+  dev=$(nmcli -t -f DEVICE,TYPE device | awk -F: '$2=="wifi"{print $1; exit}')
+  if [[ -z $dev ]]; then
+    dialog --msgbox "No Wi-Fi adapter found.\n\nPlug in an Ethernet cable (it connects by itself) or attach a Wi-Fi adapter, then run  bash ~/archpost.sh  again." 10 64 >/dev/tty
+    return 1
+  fi
+  while true; do
+    echo "Scanning Wi-Fi networks ..."
+    nmcli device wifi rescan ifname "$dev" 2>/dev/null || true
+    sleep 4
+    nets=(); secs=()
+    while IFS=: read -r sig sec ssid; do
+      [[ -n $ssid && -z ${secs[$ssid]+x} ]] || continue
+      secs[$ssid]=${sec:---}
+      nets+=("$ssid" "${sig}%   ${sec:-open}")
+    done < <(nmcli -t --escape no -f SIGNAL,SECURITY,SSID device wifi list ifname "$dev" --rescan no | sort -t: -k1,1nr)
+    items=("${nets[@]}" "__rescan" "Rescan" "__hidden" "Connect to a hidden network" "__skip" "Skip - I will connect later")
+    pick=$(dialog --title "Wi-Fi" --menu "Select a network (strongest first):" 22 72 14 "${items[@]}" 2>&1 >/dev/tty) || return 1
+    hidden=0
+    case $pick in
+      __rescan) continue ;;
+      __skip)   return 1 ;;
+      __hidden) ssid=$(dialog --inputbox "Network name (SSID):" 8 56 2>&1 >/dev/tty) || continue; hidden=1 ;;
+      *)        ssid=$pick ;;
+    esac
+    pw=""
+    if (( hidden )) || [[ -n ${secs[$ssid]:-} && ${secs[$ssid]} != "--" ]]; then
+      pw=$(dialog --insecure --passwordbox "Password for \"$ssid\"  (leave empty for an open network):" 9 64 2>&1 >/dev/tty) || continue
+    fi
+    clear
+    args=(device wifi connect "$ssid" ifname "$dev")
+    [[ -n $pw ]] && args+=(password "$pw")
+    (( hidden )) && args+=(hidden yes)
+    echo "Connecting to \"$ssid\" ..."
+    if sudo nmcli "${args[@]}"; then
+      for i in {1..15}; do online && return 0; sleep 2; done
+      dialog --msgbox "Connected to \"$ssid\" but there is no internet access.\n\nPick the network again or another one." 9 60 >/dev/tty
+    else
+      dialog --msgbox "Could not connect to \"$ssid\".\n\nWrong password? Try again." 8 52 >/dev/tty
+    fi
+  done
+}
+
+net_diag() {
+  echo "--- network diagnostics ---"
+  ip -br link; ip -4 -br addr; ip -4 route
+  nmcli device status 2>/dev/null
+  sudo journalctl -k -b --no-pager 2>/dev/null | grep -i -E 'usb|eth|enx|r8152|ax88|cdc_|link is' | tail -n 12
+  echo "---------------------------"
+}
+
+ensure_net() {  # 0 = online (recovers or asks for Wi-Fi when needed)
+  local k
+  online && return 0
+  echo "No internet connection."
+  net_recover && return 0
+  net_diag 2>&1 | tee -a "$HOME/.local/state/archpost.net.log"
+  # a system upgrade replaces the running kernel's module directory: drivers (USB NIC, ...) can no longer load
+  if [[ ! -d /usr/lib/modules/$(uname -r) ]]; then
+    echo "${C_Y}The running kernel ($(uname -r)) was replaced by an upgrade, so its drivers cannot load any more.${C_0}"
+    echo "A reboot fixes this; the post-install continues by itself after you log in."
+    KEEP_PENDING=1
+    printf 'Reboot now? [y/N] '; read -rn1 k </dev/tty; echo
+    [[ $k == [yY] ]] && sudo reboot
+    return 1
+  fi
+  wifi_tui
+}
+
+countdown() {  # countdown <seconds>: Enter = start now, c = cancel (returns 1)
+  local n=$1 k
+  while (( n > 0 )); do
+    printf '\r\033[K  Post-install starts in %2d s    [Enter] start now    [c] cancel ' "$n"
+    if read -rsn1 -t1 k </dev/tty; then
+      case $k in c|C) echo; return 1 ;; "") break ;; esac
+    fi
+    n=$((n - 1))
+  done
+  echo; return 0
+}
+
+if (( FIRSTRUN )); then
+  clear
+  printf '%s=== Arch post-install (phase 2) ===%s\n\n' "$C_B" "$C_0"
+  if online; then
+    echo "Internet connection: OK."
+    countdown 30 || { echo "Cancelled. Run  bash ~/archpost.sh  when you are ready."; exit 0; }
+  else
+    echo "No internet connection: choose a Wi-Fi network (or plug in a cable)."
+    ensure_net || { echo "No network. Connect (nmtui / iwctl), then run  bash ~/archpost.sh"; exit 0; }
+  fi
+fi
+ensure_net || { echo "No internet connection: cannot continue. Connect, then run  bash ~/archpost.sh"; exit 1; }
+command -v dialog >/dev/null || sudo pacman -S --needed --noconfirm dialog >/dev/null
+command -v lua    >/dev/null || sudo pacman -S --needed --noconfirm lua    >/dev/null
 command -v yay >/dev/null || { echo "yay not found (install it first)."; exit 1; }
 
 # ══════════════════════════ EDIT YOUR DEFAULTS HERE ══════════════════════════
@@ -29,6 +176,13 @@ command -v yay >/dev/null || { echo "yay not found (install it first)."; exit 1;
 # If the backend is broken, this version is installed from the Arch archive and pinned in IgnorePkg.
 OLLAMA_PIN="0.40.14-1"
 LLM_FILES=(chat_web.py index.html)   # files of sharicov/web_chat_ollama copied to ~/llm (add more names here)
+# Answers for "caelestia install", typed in order, \n = Enter. Empty = ask interactively.
+# Prompts: 1 "press Enter to continue" -> Enter | 2 "Back up the config directory? [Y/n]" -> n
+#          3 "Components to enable?" -> Enter | 4 "Package to clean build?" -> Enter | 5 "Diffs to show?" -> Enter
+#          6 "Remove make dependencies after install [y/N]" -> y | 7 "Import?" (PGP keys) -> y
+#          8 "Proceed with installation? [Y/n]" -> y | 9 same prompt, second time -> y
+# If it ever asks something else, the step fails and you can retry it by hand.
+CAELESTIA_ANSWERS='\nn\n\n\n\ny\ny\ny\ny\n'
 MODELS="qwen3.5:9b qwen3-coder"   # space-separated tags from ollama.com/library
 
 # unattended yay: no diff/clean/edit prompts, build deps removed automatically
@@ -207,8 +361,35 @@ ollama_backend_fix() {
   echo "Pinned. Remove 'ollama ollama-rocm' from IgnorePkg once Arch ships a fixed build."
 }
 
+avoid_subnet_conflicts() {
+  # libvirt's default network (virbr0) is 192.168.122.0/24 and docker0 is 172.17.0.0/16. In a VM on a
+  # libvirt/QEMU host the real network often uses the same range: starting libvirtd/docker then hijacks
+  # the route and the machine loses its network (DNS "unresolvable", mirrors unreachable).
+  local used n new="" f=/etc/libvirt/qemu/networks/default.xml
+  used=$(ip -4 route show | grep -v -E 'virbr|docker0|br-' || true)
+  if [[ -f $f ]] && grep -q '192\.168\.122\.' "$f" && grep -q '^192\.168\.122\.' <<<"$used"; then
+    for n in 150 151 152 153 154 155; do
+      grep -q "^192\.168\.$n\." <<<"$used" || { new=192.168.$n; break; }
+    done
+    if [[ -n $new ]]; then
+      echo "   192.168.122.0/24 is in use by this machine's real network: libvirt default network -> $new.0/24"
+      sudo sed -i "s/192\.168\.122\./$new./g" "$f"
+      if command -v virsh >/dev/null && systemctl is-active --quiet libvirtd; then
+        sudo virsh net-destroy default >/dev/null 2>&1 || true
+        sudo virsh net-define "$f" >/dev/null && sudo virsh net-start default >/dev/null || true
+      fi
+    fi
+  fi
+  if grep -q '^172\.17\.' <<<"$used" && [[ ! -s /etc/docker/daemon.json ]]; then
+    echo "   172.17.0.0/16 is in use: docker0 will use 10.211.0.1/24 instead"
+    sudo mkdir -p /etc/docker
+    echo '{ "bip": "10.211.0.1/24" }' | sudo tee /etc/docker/daemon.json >/dev/null
+  fi
+}
+
 step_services() {
   local u f
+  avoid_subnet_conflicts
   for u in "${!SVC[@]}"; do
     [[ ${SVC[$u]} == on ]] || continue
     if ! systemctl cat "$u" &>/dev/null; then echo "   skip $u (not installed)"; continue; fi
@@ -386,8 +567,10 @@ EOF
   fi
 
   sudo pacman -Syu --noconfirm   # keep Qt/quickshell in sync before AUR builds
-  # unattended: answer any question of the installer with "y" (the group never fails the pipeline)
-  { yes y 2>/dev/null || true; } | caelestia install
+  # Empty CAELESTIA_ANSWERS (top of the script) = interactive. Otherwise the text is typed into the installer,
+  # one \n per Enter, in the order of the prompts.
+  if [[ -n $CAELESTIA_ANSWERS ]]; then printf '%b' "$CAELESTIA_ANSWERS" | caelestia install
+  else caelestia install; fi
 
   local H=$HOME/.config/hypr T=$HOME/.local/state/caelestia/dots/hypr
   [[ -d $T ]] || { echo "Missing $T (did caelestia install finish?)"; exit 1; }
@@ -474,6 +657,20 @@ step_plugins() {
   # load the new shell right away: stop the old one, then start the new one detached
   caelestia shell -k || true
   caelestia shell -d
+  # dynamic colours: the choice is stored by caelestia (it survives reboots); also re-applied at every
+  # Hyprland start through hypr-user.lua, so it stays enabled whatever happens to the state file
+  sleep 5
+  caelestia scheme set -n dynamic || echo "   warning: could not set the dynamic scheme (run: caelestia scheme set -n dynamic)"
+  local f=$HOME/.config/caelestia/hypr-user.lua
+  if [[ -f $f ]] && ! grep -q 'scheme set -n dynamic' "$f"; then
+    cat >> "$f" <<'EOF'
+
+-- ── Caelestia: dynamic colour scheme at every start ───────────────
+hl.on("hyprland.start", function()
+    hl.exec_cmd("sh -c 'sleep 10; caelestia scheme set -n dynamic'")
+end)
+EOF
+  fi
 }
 
 # ─────────────────────────────── run ──────────────────────────────────────────
@@ -494,7 +691,7 @@ fix_shell() {
 
 fix_opencode() {
   export PATH="$HOME/.opencode/bin:$PATH"
-  command -v opencode >/dev/null || ( set -e; step_opencode ) || true
+  command -v opencode >/dev/null || { ensure_net; ( set -e; step_opencode ); } || true
   command -v opencode >/dev/null || { echo "opencode is not available."; return 0; }
   printf '\n%sopencode: log in to a provider first (/connect). Suggested message:%s\n' "$C_Y" "$C_0"
   echo "  The Arch post-install step \"$CUR\" failed. Read the output, find the cause and fix it."
@@ -523,7 +720,7 @@ for id in "${ORDER[@]}"; do
     printf '\n%s══════════════════════════════════════════════════════════════════════\n' "$C_B"
     printf '  STEP %d/%d: %s\n' "$n" "$total" "$CUR"
     printf '══════════════════════════════════════════════════════════════════════%s\n' "$C_0"
-    ( set -eEuo pipefail; "step_$id" ); rc=$?
+    if ensure_net; then ( set -eEuo pipefail; "step_$id" ); rc=$?; else rc=1; echo "No internet connection."; fi
     if ((rc == 0)); then echo "$id" >> "$STATE"; RESULT+=("OK    $id"); printf '%s✔ done: %s%s\n' "$C_G" "$CUR" "$C_0"; break; fi
     fail_menu; act=$?
     case $act in

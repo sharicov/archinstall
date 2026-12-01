@@ -23,11 +23,14 @@ Piping a script into bash runs it as root, so read it first if you like.
 
 You answer a few menus (disk, system, user, packages, services, options), confirm once, and the installation runs by itself. When it finishes the machine reboots (15 s countdown, cancelable).
 
-After the first boot, log in through the greeter and run in a terminal:
+After the reboot, just log in through the greeter. Phase 2 starts **by itself** in a terminal window:
 
-```bash
-bash ~/archpost.sh
-```
+- **Online:** a 30-second countdown (`Enter` = start now, `c` = cancel), then `archpost.sh` runs unattended.
+- **Offline:** a Wi-Fi menu (scan, pick a network, enter the password, hidden networks supported), then `archpost.sh` runs.
+
+You can always start it manually with `bash ~/archpost.sh`. Wi-Fi tools are part of the base install: NetworkManager (`nmcli`, `nmtui`) with the iwd backend (`iwctl`), `wpa_supplicant`, `iw`, `wireless-regdb`.
+
+> The installer leaves passwordless `sudo` for your user until `archpost.sh` finishes or is cancelled, so the first-login run can be unattended. `archpost.sh` removes it when it exits.
 
 ## Installer menus
 
@@ -123,6 +126,8 @@ Change the models in the `MODELS=` line at the top of `archpost.sh`.
 
 ## Notes
 
+- The network is checked before every post-install step. If it drops, the script tries to recover (restart NetworkManager, public DNS fallback) and falls back to the Wi-Fi menu.
+- Inside a VM whose own network uses `192.168.122.0/24` (the libvirt default), starting libvirt would hijack that subnet and cut the VM off. `archpost.sh` moves libvirt's default network (and docker0 if `172.17.0.0/16` is taken) to a free range first.
 - **UEFI only.** In a VM, use OVMF.
 - GRUB is installed with `--removable` by default (safe for VMs); turn that option off on a real multi-boot PC. os-prober adds other operating systems to the GRUB menu.
 - `qemu-guest-agent` has no `[Install]` section: udev starts it when the VM has the guest-agent channel, so the scripts do not try to enable it.
