@@ -812,6 +812,11 @@ st_packages() {
     fi
   fi
 
+  if [[ ${OSEL[opencode]} == on ]]; then
+    echo "Installing opencode into the new system (AI help for the post-install)"
+    $CH pacman -S --needed --noconfirm opencode || echo "WARNING: opencode not installed; archpost.sh will retry."
+  fi
+
   if [[ ${PSEL[ollama-rocm]:-off} == on ]]; then
     echo "Checking the ollama-rocm backend"
     if $CH bash -c 'for f in /usr/lib/ollama/rocm_*/libggml-hip.so; do ldd "$f" 2>&1 | grep -q "not found" && exit 1; done; exit 0'; then

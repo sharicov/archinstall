@@ -2,8 +2,6 @@
 
 An unattended, menu-driven **Arch Linux installer** (UEFI, btrfs + zstd, GRUB) with a Hyprland / Caelestia desktop and a local-AI toolbox (Ollama, Open WebUI, opencode).
 
-isharicov claude
-
 Two scripts, two phases:
 
 | Phase | Script | Where it runs |
@@ -122,7 +120,7 @@ Unattended by default; run `bash ~/archpost.sh --ask` to get menus back. Finishe
 | `ollama` | Pulls `qwen3.5:9b` and `qwen3-coder`, then checks GPU use |
 | `llm` | Copies `chat_web.py` and `index.html` from [sharicov/web_chat_ollama](https://github.com/sharicov/web_chat_ollama) into `~/llm` (list is `LLM_FILES` at the top of `archpost.sh`) |
 | `playwright` | `playwright install firefox` |
-| `opencode` | Installs the opencode CLI |
+| `opencode` | Installs the opencode CLI (it is also installed at the start of the script and by the installer, so the failure menu can use it) |
 
 Change the models in the `MODELS=` line at the top of `archpost.sh`.
 

@@ -169,6 +169,15 @@ fi
 ensure_net || { echo "No internet connection: cannot continue. Connect, then run  bash ~/archpost.sh"; exit 1; }
 command -v dialog >/dev/null || sudo pacman -S --needed --noconfirm dialog >/dev/null
 command -v lua    >/dev/null || sudo pacman -S --needed --noconfirm lua    >/dev/null
+
+# opencode first, so the "o" entry of the failure menu works from the very first step
+export PATH="$HOME/.opencode/bin:$PATH"
+if ! command -v opencode >/dev/null; then
+  echo "Installing opencode (AI help if a step fails) ..."
+  sudo pacman -S --needed --noconfirm opencode >/dev/null 2>&1 \
+    || curl -fsSL https://opencode.ai/v2/install 2>/dev/null | bash >/dev/null 2>&1 || true
+  if command -v opencode >/dev/null; then echo "opencode is ready."; else echo "warning: opencode could not be installed (no AI help)."; fi
+fi
 command -v yay >/dev/null || { echo "yay not found (install it first)."; exit 1; }
 
 # ══════════════════════════ EDIT YOUR DEFAULTS HERE ══════════════════════════
