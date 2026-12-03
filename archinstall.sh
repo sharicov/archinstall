@@ -83,6 +83,7 @@ gvfs-smb|GVfs SMB|on
 mc|Midnight Commander|on
 unzip|unzip|on
 7zip|7zip|on
+xarchiver|Xarchiver (archive manager GUI)|on
 unrar|unrar|on
 udiskie|Automount|on'
 CAT_PKGS[netfs]='nfs-utils|NFS|on

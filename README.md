@@ -97,7 +97,7 @@ opencode ([anomalyco/opencode](https://github.com/anomalyco/opencode)) is downlo
 | Desktop & login | Hyprland, portals, fish, kitty, Firefox, greetd + tuigreet, **caelestia-cli** |
 | Monitoring | nvtop, btop, glances, ncdu, duf, Mission Center, lm_sensors |
 | Gaming | gamemode, gamescope, MangoHud, GOverlay, umu-launcher |
-| Files & archives | COSMIC Files, gvfs (NFS/SMB), mc, 7zip, unrar, udiskie |
+| Files & archives | COSMIC Files, gvfs (NFS/SMB), mc, 7zip, xarchiver, unrar, udiskie |
 | Network filesystems | nfs-utils, cifs-utils, smbclient, sshfs |
 | Filesystem & disk tools | btrfs-assistant, compsize, duperemove, gparted, testdisk, ddrescue and more |
 | Containers, VMs & AI | Docker, QEMU, libvirt, virt-manager, OVMF, swtpm, Playwright |
