@@ -116,13 +116,15 @@ Unattended by default; run `bash ~/archpost.sh --ask` to get menus back. Finishe
 | `snapper` | Snapshot config for `/` plus snap-pac |
 | `caelestia` | `caelestia-cli`, your Hyprland user config, `caelestia install` |
 | `plugins` | Replaces `caelestia-shell` with `caelestia-shell-plugins-git` and reloads the shell in the same session |
+| `keybinds` | Installs [sharicov/keybind-menu](https://github.com/sharicov/keybind-menu) (`lua`, `wofi`, `wtype`): searchable shortcut menu on `SUPER + ALT + K`. Runs after `plugins` because it needs Caelestia's Lua config and its loader line must stay last in `hypr-user.lua` |
 | `containers` | Portainer (`https://localhost:9443`) and Open WebUI (`http://localhost:8080`) |
 | `ollama` | Pulls `qwen3.5:9b` and `qwen3-coder`, then checks GPU use |
 | `llm` | Copies `chat_web.py` and `index.html` from [sharicov/web_chat_ollama](https://github.com/sharicov/web_chat_ollama) into `~/llm` (list is `LLM_FILES` at the top of `archpost.sh`) |
+| `mcconfig` | Runs [sharicov/mc_config](https://github.com/sharicov/mc_config): Midnight Commander skin, hotlist, `.exe` via gamescope + umu, ROM and archive associations, VirusTotal menu entry |
 | `playwright` | `playwright install firefox` |
 | `opencode` | Installs the opencode CLI (it is also installed at the start of the script and by the installer, so the failure menu can use it) |
 
-Change the models in the `MODELS=` line at the top of `archpost.sh`.
+Change the models in the `MODELS=` line at the top of `archpost.sh`. The repositories for `keybinds` and `mcconfig` are `KEYBIND_MENU_REPO` and `MC_CONFIG_REPO` in the same block.
 
 ## Notes
 

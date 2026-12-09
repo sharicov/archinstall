@@ -12,6 +12,8 @@
 # First login: started automatically by the installer (--firstrun): 30 s countdown (Enter = now, c = cancel)
 # when online, otherwise the Wi-Fi menu first.
 # Resumable: finished steps are remembered in ~/.local/state/archpost.done.
+# Extras: keybind-menu (sharicov/keybind-menu, SUPER + ALT + K) and mc_config (sharicov/mc_config) are cloned from GitHub
+# and run by their own installers; keybind-menu runs after the Caelestia steps because it needs Caelestia's Lua config.
 # Caelestia: "caelestia install" runs first, then the plugin step in the same session
 # (caelestia-shell is replaced by caelestia-shell-plugins-git and the new shell is loaded at once).
 # ──────────────────────────────────────────────────────────────────────────────
@@ -185,6 +187,8 @@ command -v yay >/dev/null || { echo "yay not found (install it first)."; exit 1;
 # If the backend is broken, this version is installed from the Arch archive and pinned in IgnorePkg.
 OLLAMA_PIN="0.40.14-1"
 LLM_FILES=(chat_web.py index.html)   # files of sharicov/web_chat_ollama copied to ~/llm (add more names here)
+KEYBIND_MENU_REPO=https://github.com/sharicov/keybind-menu   # searchable Hyprland shortcut menu (runs its install.sh)
+MC_CONFIG_REPO=https://github.com/sharicov/mc_config         # Midnight Commander setup for games/ROMs (runs mc_config.sh)
 # "caelestia install" is answered by reading its prompts: whenever the output matches a pattern below
 # (regex, case-insensitive) the answer is sent ('' = just Enter). Prompts that match nothing are left to you:
 # type your answer in the same window. Patterns are checked in the order the text appears.
@@ -212,6 +216,8 @@ containers|Docker: Portainer + Open WebUI|on
 ollama|Pull Ollama models + GPU check|on
 playwright|playwright install firefox|on
 llm|Copy the web_chat_ollama files (chat_web.py, index.html) to ~/llm|on
+keybinds|keybind-menu: searchable Hyprland shortcut menu (SUPER + ALT + K)|on
+mcconfig|mc_config: Midnight Commander for games and ROMs|on
 opencode|Install opencode (AI CLI for fixing the OS)|on
 plugins|Caelestia shell plugins (right after caelestia install, same session)|on'
 
@@ -706,6 +712,39 @@ step_llm() {
   (( miss == 0 ))
 }
 
+step_keybinds() {
+  # sharicov/keybind-menu: needs Caelestia's Lua config (~/.config/hypr/hyprland/keybinds.lua) and its hypr-user.lua,
+  # so it runs after the caelestia + plugins steps. The installer appends its loader line to hypr-user.lua; that line
+  # must stay the LAST thing in the file, which is why this step comes after "plugins" (it appends to the same file).
+  local tmp k=$HOME/.config/hypr/hyprland/keybinds.lua
+  [[ -f $k ]] || { echo "Missing $k: run the caelestia step first."; exit 1; }
+  [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] \
+    || echo "   note: not inside the Hyprland session: the live conflict check and the reload are skipped (log in again to load it)."
+  # install.sh would ask before installing these; having them already keeps it unattended
+  sudo pacman -S --needed --noconfirm lua wofi wtype
+  command -v git >/dev/null || sudo pacman -S --needed --noconfirm git
+  tmp=$(mktemp -d); trap "rm -rf '$tmp'" EXIT   # expanded now: the local $tmp is gone when the trap fires
+  git clone --depth 1 "$KEYBIND_MENU_REPO" "$tmp/repo"
+  # </dev/null: never wait for a prompt (install.sh then takes its safe defaults)
+  ( cd "$tmp/repo" && bash install.sh </dev/null )
+  [[ -x $HOME/.local/bin/keybind-menu ]] || { echo "keybind-menu was not installed."; exit 1; }
+  grep -q 'keybind-menu' "$HOME/.config/caelestia/hypr-user.lua" || { echo "Loader line missing in hypr-user.lua."; exit 1; }
+  echo "keybind-menu installed: press SUPER + ALT + K, or run: keybind-menu"
+}
+
+step_mcconfig() {
+  # sharicov/mc_config: mc skin, hotlist, file associations (.exe via gamescope + umu, ROMs, archives), VirusTotal entry.
+  # The script installs its own packages with pacman and keeps existing mc settings.
+  local tmp
+  command -v git >/dev/null || sudo pacman -S --needed --noconfirm git
+  tmp=$(mktemp -d); trap "rm -rf '$tmp'" EXIT   # expanded now: the local $tmp is gone when the trap fires
+  git clone --depth 1 "$MC_CONFIG_REPO" "$tmp/repo"
+  [[ -f $tmp/repo/mc_config.sh ]] || { echo "mc_config.sh not found in $MC_CONFIG_REPO"; exit 1; }
+  bash "$tmp/repo/mc_config.sh"
+  [[ -x $HOME/bin/umu-run-wrapper ]] || { echo "mc_config did not create ~/bin/umu-run-wrapper."; exit 1; }
+  command -v mc >/dev/null || { echo "mc is not installed."; exit 1; }
+}
+
 step_playwright() { playwright install firefox; }
 
 step_opencode() {
@@ -748,13 +787,14 @@ EOF
 
 # ─────────────────────────────── run ──────────────────────────────────────────
 C_B=$'\e[1;36m' C_R=$'\e[1;31m' C_G=$'\e[1;32m' C_Y=$'\e[1;33m' C_0=$'\e[0m'
-ORDER=(gpu services ollamagpu snapper caelestia plugins containers ollama llm playwright opencode)
+ORDER=(gpu services ollamagpu snapper caelestia plugins keybinds containers ollama llm mcconfig playwright opencode)
 declare -A TITLE=(
   [gpu]="Graphics drivers + Ollama backend"      [services]="Starting and enabling services"
   [ollamagpu]="Ollama GPU access + diagnostics"  [snapper]="Btrfs snapshots (snapper + snap-pac)"
   [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"
   [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
   [llm]="web_chat_ollama scripts -> ~/llm"
+  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [mcconfig]="Midnight Commander setup (mc_config)"
   [opencode]="opencode AI CLI"                   [plugins]="Caelestia shell plugins")
 
 fix_shell() {
