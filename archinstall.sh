@@ -57,6 +57,7 @@ CAT_PKGS[desktop]='hyprland|Hyprland compositor|on
 xdg-desktop-portal-hyprland|Hyprland portal|on
 bluez|Bluetooth stack (bluetoothd)|on
 bluez-utils|bluetoothctl and Bluetooth tools|on
+blueman|Bluetooth manager and tray applet|on
 fish|Fish shell|on
 kitty|Kitty terminal|on
 firefox|Firefox|on

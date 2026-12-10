@@ -218,7 +218,7 @@ ollama|Pull Ollama models + GPU check|on
 playwright|playwright install firefox|on
 llm|Copy the web_chat_ollama files (chat_web.py, index.html) to ~/llm|on
 keybinds|keybind-menu: searchable Hyprland shortcut menu (SUPER + ALT + K)|on
-bluetooth|Bluetooth: enable the bluetooth service and reload the Caelestia shell|on
+bluetooth|Bluetooth: service, blueman tray applet (autostart), Caelestia shell reload|on
 mcconfig|mc_config: Midnight Commander for games and ROMs|on
 flightdeck|FlightDeck: Hyprland / Caelestia configuration manager (AUR)|on
 opencode|Install opencode (AI CLI for fixing the OS)|on
@@ -717,7 +717,7 @@ step_llm() {
 
 step_keybinds() {
   # sharicov/keybind-menu: needs Caelestia's Lua config (~/.config/hypr/hyprland/keybinds.lua) and its hypr-user.lua,
-  # so it runs after the caelestia + plugins steps. The installer appends its loader line to hypr-user.lua; that line
+  # so it runs after the caelestia, plugins and bluetooth steps. The installer appends its loader line to hypr-user.lua; that line
   # must stay the LAST thing in the file, which is why this step comes after "plugins" (it appends to the same file).
   local tmp k=$HOME/.config/hypr/hyprland/keybinds.lua
   [[ -f $k ]] || { echo "Missing $k: run the caelestia step first."; exit 1; }
@@ -737,7 +737,7 @@ step_keybinds() {
 
 step_bluetooth() {
   # bluetoothd must be running when the shell starts, or the Caelestia bluetooth panel stays empty
-  systemctl cat bluetooth.service &>/dev/null || sudo pacman -S --needed --noconfirm bluez bluez-utils
+  sudo pacman -S --needed --noconfirm bluez bluez-utils blueman
   sudo rfkill unblock bluetooth 2>/dev/null || true
   sudo systemctl enable --now bluetooth
   systemctl is-active --quiet bluetooth || { echo "bluetooth.service is not running."; exit 1; }
@@ -750,6 +750,24 @@ step_bluetooth() {
     qs -c caelestia -d
   else
     echo "   not inside the Hyprland session: the shell is not reloaded (run: qs -c caelestia)"
+  fi
+  # blueman tray applet: start it now (after the shell reload, so it registers in the new tray) ...
+  if [[ -n ${WAYLAND_DISPLAY:-} ]] && ! pgrep -x blueman-applet >/dev/null; then
+    setsid -f blueman-applet >/dev/null 2>&1
+  fi
+  # ... and at every Hyprland start. Appended to hypr-user.lua like the dynamic-scheme hook; this step runs
+  # BEFORE keybinds so the keybind-menu loader line stays the last line of the file.
+  local f=$HOME/.config/caelestia/hypr-user.lua
+  if [[ -f $f ]] && ! grep -q 'blueman-applet' "$f"; then
+    cat >> "$f" <<'EOF'
+
+-- ── Bluetooth tray applet (blueman) at every start ────────────────
+hl.on("hyprland.start", function()
+    hl.exec_cmd("blueman-applet")
+end)
+EOF
+  else
+    [[ -f $f ]] || echo "   warning: $f not found: run the caelestia step, then add blueman-applet to your Hyprland autostart."
   fi
 }
 
@@ -815,14 +833,14 @@ EOF
 
 # ─────────────────────────────── run ──────────────────────────────────────────
 C_B=$'\e[1;36m' C_R=$'\e[1;31m' C_G=$'\e[1;32m' C_Y=$'\e[1;33m' C_0=$'\e[0m'
-ORDER=(gpu services ollamagpu snapper caelestia plugins keybinds bluetooth containers ollama llm mcconfig flightdeck playwright opencode)
+ORDER=(gpu services ollamagpu snapper caelestia plugins bluetooth keybinds containers ollama llm mcconfig flightdeck playwright opencode)
 declare -A TITLE=(
   [gpu]="Graphics drivers + Ollama backend"      [services]="Starting and enabling services"
   [ollamagpu]="Ollama GPU access + diagnostics"  [snapper]="Btrfs snapshots (snapper + snap-pac)"
   [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"
   [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
   [llm]="web_chat_ollama scripts -> ~/llm"
-  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [bluetooth]="Bluetooth service + shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"
+  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"
   [opencode]="opencode AI CLI"                   [plugins]="Caelestia shell plugins")
 
 fix_shell() {
