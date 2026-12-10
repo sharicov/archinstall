@@ -188,6 +188,7 @@ command -v yay >/dev/null || { echo "yay not found (install it first)."; exit 1;
 OLLAMA_PIN="0.40.14-1"
 LLM_FILES=(chat_web.py index.html)   # files of sharicov/web_chat_ollama copied to ~/llm (add more names here)
 KEYBIND_MENU_REPO=https://github.com/sharicov/keybind-menu   # searchable Hyprland shortcut menu (runs its install.sh)
+FLIGHTDECK_PKG=astra-flightdeck   # AUR: Hyprland/Caelestia config manager (builds from source; astra-flightdeck-bin is precompiled)
 MC_CONFIG_REPO=https://github.com/sharicov/mc_config         # Midnight Commander setup for games/ROMs (runs mc_config.sh)
 # "caelestia install" is answered by reading its prompts: whenever the output matches a pattern below
 # (regex, case-insensitive) the answer is sent ('' = just Enter). Prompts that match nothing are left to you:
@@ -218,6 +219,7 @@ playwright|playwright install firefox|on
 llm|Copy the web_chat_ollama files (chat_web.py, index.html) to ~/llm|on
 keybinds|keybind-menu: searchable Hyprland shortcut menu (SUPER + ALT + K)|on
 mcconfig|mc_config: Midnight Commander for games and ROMs|on
+flightdeck|FlightDeck: Hyprland / Caelestia configuration manager (AUR)|on
 opencode|Install opencode (AI CLI for fixing the OS)|on
 plugins|Caelestia shell plugins (right after caelestia install, same session)|on'
 
@@ -745,6 +747,13 @@ step_mcconfig() {
   command -v mc >/dev/null || { echo "mc is not installed."; exit 1; }
 }
 
+step_flightdeck() {
+  # AUR package builds a Qt 6 / C++20 app from source, so it takes a while; build deps are removed afterwards (--removemake)
+  yay -S --needed "${YAY_OPTS[@]}" "$FLIGHTDECK_PKG"
+  command -v flightdeck >/dev/null || { echo "flightdeck was not installed."; exit 1; }
+  echo "FlightDeck installed: run  flightdeck  (CLI: flightdeck --help)"
+}
+
 step_playwright() { playwright install firefox; }
 
 step_opencode() {
@@ -787,14 +796,14 @@ EOF
 
 # ─────────────────────────────── run ──────────────────────────────────────────
 C_B=$'\e[1;36m' C_R=$'\e[1;31m' C_G=$'\e[1;32m' C_Y=$'\e[1;33m' C_0=$'\e[0m'
-ORDER=(gpu services ollamagpu snapper caelestia plugins keybinds containers ollama llm mcconfig playwright opencode)
+ORDER=(gpu services ollamagpu snapper caelestia plugins keybinds containers ollama llm mcconfig flightdeck playwright opencode)
 declare -A TITLE=(
   [gpu]="Graphics drivers + Ollama backend"      [services]="Starting and enabling services"
   [ollamagpu]="Ollama GPU access + diagnostics"  [snapper]="Btrfs snapshots (snapper + snap-pac)"
   [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"
   [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
   [llm]="web_chat_ollama scripts -> ~/llm"
-  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [mcconfig]="Midnight Commander setup (mc_config)"
+  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"
   [opencode]="opencode AI CLI"                   [plugins]="Caelestia shell plugins")
 
 fix_shell() {
