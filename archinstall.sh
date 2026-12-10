@@ -55,6 +55,8 @@ pipewire-jack|PipeWire JACK (avoids jack2)|on
 wireplumber|WirePlumber|on'
 CAT_PKGS[desktop]='hyprland|Hyprland compositor|on
 xdg-desktop-portal-hyprland|Hyprland portal|on
+bluez|Bluetooth stack (bluetoothd)|on
+bluez-utils|bluetoothctl and Bluetooth tools|on
 fish|Fish shell|on
 kitty|Kitty terminal|on
 firefox|Firefox|on

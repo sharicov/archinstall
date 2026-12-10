@@ -218,6 +218,7 @@ ollama|Pull Ollama models + GPU check|on
 playwright|playwright install firefox|on
 llm|Copy the web_chat_ollama files (chat_web.py, index.html) to ~/llm|on
 keybinds|keybind-menu: searchable Hyprland shortcut menu (SUPER + ALT + K)|on
+bluetooth|Bluetooth: enable the bluetooth service and reload the Caelestia shell|on
 mcconfig|mc_config: Midnight Commander for games and ROMs|on
 flightdeck|FlightDeck: Hyprland / Caelestia configuration manager (AUR)|on
 opencode|Install opencode (AI CLI for fixing the OS)|on
@@ -734,6 +735,24 @@ step_keybinds() {
   echo "keybind-menu installed: press SUPER + ALT + K, or run: keybind-menu"
 }
 
+step_bluetooth() {
+  # bluetoothd must be running when the shell starts, or the Caelestia bluetooth panel stays empty
+  systemctl cat bluetooth.service &>/dev/null || sudo pacman -S --needed --noconfirm bluez bluez-utils
+  sudo rfkill unblock bluetooth 2>/dev/null || true
+  sudo systemctl enable --now bluetooth
+  systemctl is-active --quiet bluetooth || { echo "bluetooth.service is not running."; exit 1; }
+  if command -v bluetoothctl >/dev/null && ! timeout 10 bluetoothctl list 2>/dev/null | grep -q '^Controller'; then
+    echo "   note: no Bluetooth adapter found (normal in a VM without USB passthrough); the service is enabled anyway."
+  fi
+  # reload the shell so it picks up the running service (same as: qs -c caelestia)
+  if [[ -n ${WAYLAND_DISPLAY:-} ]] && command -v qs >/dev/null; then
+    qs kill -c caelestia 2>/dev/null || caelestia shell -k 2>/dev/null || true
+    qs -c caelestia -d
+  else
+    echo "   not inside the Hyprland session: the shell is not reloaded (run: qs -c caelestia)"
+  fi
+}
+
 step_mcconfig() {
   # sharicov/mc_config: mc skin, hotlist, file associations (.exe via gamescope + umu, ROMs, archives), VirusTotal entry.
   # The script installs its own packages with pacman and keeps existing mc settings.
@@ -796,14 +815,14 @@ EOF
 
 # ─────────────────────────────── run ──────────────────────────────────────────
 C_B=$'\e[1;36m' C_R=$'\e[1;31m' C_G=$'\e[1;32m' C_Y=$'\e[1;33m' C_0=$'\e[0m'
-ORDER=(gpu services ollamagpu snapper caelestia plugins keybinds containers ollama llm mcconfig flightdeck playwright opencode)
+ORDER=(gpu services ollamagpu snapper caelestia plugins keybinds bluetooth containers ollama llm mcconfig flightdeck playwright opencode)
 declare -A TITLE=(
   [gpu]="Graphics drivers + Ollama backend"      [services]="Starting and enabling services"
   [ollamagpu]="Ollama GPU access + diagnostics"  [snapper]="Btrfs snapshots (snapper + snap-pac)"
   [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"
   [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
   [llm]="web_chat_ollama scripts -> ~/llm"
-  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"
+  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [bluetooth]="Bluetooth service + shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"
   [opencode]="opencode AI CLI"                   [plugins]="Caelestia shell plugins")
 
 fix_shell() {

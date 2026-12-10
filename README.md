@@ -117,6 +117,7 @@ Unattended by default; run `bash ~/archpost.sh --ask` to get menus back. Finishe
 | `caelestia` | `caelestia-cli`, your Hyprland user config, `caelestia install` |
 | `plugins` | Replaces `caelestia-shell` with `caelestia-shell-plugins-git` and reloads the shell in the same session |
 | `keybinds` | Installs [sharicov/keybind-menu](https://github.com/sharicov/keybind-menu) (`lua`, `wofi`, `wtype`): searchable shortcut menu on `SUPER + ALT + K`. Runs after `plugins` because it needs Caelestia's Lua config and its loader line must stay last in `hypr-user.lua` |
+| `bluetooth` | `sudo systemctl enable --now bluetooth` (`bluez` and `bluez-utils` are in the base package list), then reloads the shell with `qs -c caelestia` so its Bluetooth panel sees the adapter |
 | `containers` | Portainer (`https://localhost:9443`) and Open WebUI (`http://localhost:8080`) |
 | `ollama` | Pulls `qwen3.5:9b` and `qwen3-coder`, then checks GPU use |
 | `llm` | Copies `chat_web.py` and `index.html` from [sharicov/web_chat_ollama](https://github.com/sharicov/web_chat_ollama) into `~/llm` (list is `LLM_FILES` at the top of `archpost.sh`) |
