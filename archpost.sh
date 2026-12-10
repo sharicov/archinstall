@@ -188,6 +188,7 @@ command -v yay >/dev/null || { echo "yay not found (install it first)."; exit 1;
 OLLAMA_PIN="0.40.14-1"
 LLM_FILES=(chat_web.py index.html)   # files of sharicov/web_chat_ollama copied to ~/llm (add more names here)
 KEYBIND_MENU_REPO=https://github.com/sharicov/keybind-menu   # searchable Hyprland shortcut menu (runs its install.sh)
+GLIFF_REPO=https://github.com/omacom/gliff.git   # Hyprland remote desktop over SSH (built with makepkg via its bin/install)
 FLIGHTDECK_PKG=astra-flightdeck   # AUR: Hyprland/Caelestia config manager (builds from source; astra-flightdeck-bin is precompiled)
 MC_CONFIG_REPO=https://github.com/sharicov/mc_config         # Midnight Commander setup for games/ROMs (runs mc_config.sh)
 # "caelestia install" is answered by reading its prompts: whenever the output matches a pattern below
@@ -221,6 +222,8 @@ keybinds|keybind-menu: searchable Hyprland shortcut menu (SUPER + ALT + K)|on
 bluetooth|Bluetooth: service, blueman tray applet (autostart), Caelestia shell reload|on
 mcconfig|mc_config: Midnight Commander for games and ROMs|on
 flightdeck|FlightDeck: Hyprland / Caelestia configuration manager (AUR)|on
+gliff|gliff: Hyprland remote desktop over SSH (built from source)|on
+tailscale|Tailscale: install, enable tailscaled, log in (opens a login URL)|on
 opencode|Install opencode (AI CLI for fixing the OS)|on
 plugins|Caelestia shell plugins (right after caelestia install, same session)|on'
 
@@ -594,43 +597,43 @@ hl.config({
 
 -- ── Monitors ──────────────────────────────────────────────────────
 -- 4K Hisense monitor, left side
-hl.monitor({
-    output = "HDMI-A-1",
-    mode = "3840x2160@60",
-    position = "0x0",
-    scale = 1
-})
+-- hl.monitor({
+--     output = "HDMI-A-1",
+--     mode = "3840x2160@60",
+--     position = "0x0",
+--     scale = 1
+-- })
 
 -- LG Ultrawide to the right, aligned at the bottom
-hl.monitor({
-    output = "DP-1",
-    mode = "2560x1080@75",
-    position = "3840x1080",
-    scale = 1
-})
+-- hl.monitor({
+--     output = "DP-1",
+--     mode = "2560x1080@75",
+--     position = "3840x1080",
+--     scale = 1
+-- })
 
 -- ── Workspaces (rules incl. per-monitor borders and gaps) ─────────
-hl.workspace_rule({
-    workspace = "1",
-    monitor = "HDMI-A-1",
-    border_size = 2,
-    gaps_in = 2,
-    gaps_out = 5
-})
+-- hl.workspace_rule({
+--     workspace = "1",
+--     monitor = "HDMI-A-1",
+--     border_size = 2,
+--     gaps_in = 2,
+--     gaps_out = 5
+-- })
 
-hl.workspace_rule({
-    workspace = "2",
-    monitor = "DP-1",
-    border_size = 1,
-    gaps_in = 1,
-    gaps_out = 3
-})
+-- hl.workspace_rule({
+--     workspace = "2",
+--     monitor = "DP-1",
+--     border_size = 1,
+--     gaps_in = 1,
+--     gaps_out = 3
+-- })
 
 -- ── XWayland Primary Display Fix ──────────────────────────────────
 -- Forces games running under XWayland to open on the 4K Hisense
-hl.on("hyprland.start", function()
-    hl.exec_cmd("xrandr --output HDMI-A-1 --primary")
-end)
+-- hl.on("hyprland.start", function()
+--     hl.exec_cmd("xrandr --output HDMI-A-1 --primary")
+-- end)
 
 -- ── Middle Mouse copy paste ───────────────────────────────────────
 hl.config({
@@ -642,7 +645,7 @@ hl.config({
 -- Resize borders
 hl.config({
     general = {
-        resize_on_border = true,
+        -- resize_on_border = true,
         extend_border_grab_area = 15,
     },
 })
@@ -791,6 +794,34 @@ step_flightdeck() {
   echo "FlightDeck installed: run  flightdeck  (CLI: flightdeck --help)"
 }
 
+step_gliff() {
+  # Installs gliff AND gliff-server (needed on the remote machine too). bin/install = makepkg -fsi in pkgbuild/,
+  # which builds with cargo from this checkout (newer than the last release). --noconfirm goes through to pacman.
+  local tmp
+  command -v git >/dev/null || sudo pacman -S --needed --noconfirm git
+  tmp=$(mktemp -d); trap "rm -rf '$tmp'" EXIT   # expanded now: the local $tmp is gone when the trap fires
+  git clone --depth 1 "$GLIFF_REPO" "$tmp/gliff"
+  "$tmp/gliff/bin/install" --noconfirm
+  command -v gliff >/dev/null || { echo "gliff was not installed."; exit 1; }
+  echo "gliff installed: gliff user@host   (--output DP-1 mirrors one screen, --headless gives a private one)"
+}
+
+step_tailscale() {
+  # Needs a web browser: "tailscale up" prints a login URL that you open in Firefox (or any browser)
+  sudo pacman -S --needed --noconfirm tailscale
+  sudo systemctl enable --now tailscaled   # = start + enable
+  local i
+  for i in {1..20}; do [[ -S /var/run/tailscale/tailscaled.sock ]] && break; sleep 0.5; done
+  if tailscale ip -4 &>/dev/null; then
+    echo "Tailscale is already logged in: $(tailscale ip -4 | head -n1)"
+  else
+    echo "Open the login URL printed below in your browser ..."
+    timeout 600 sudo tailscale up --operator="$USER"   # --operator: later "tailscale ..." needs no sudo
+  fi
+  tailscale ip -4 &>/dev/null || { echo "Tailscale is not logged in."; exit 1; }
+  echo "Tailscale up: $(tailscale ip -4 | head -n1)"
+}
+
 step_playwright() { playwright install firefox; }
 
 step_opencode() {
@@ -833,14 +864,14 @@ EOF
 
 # ─────────────────────────────── run ──────────────────────────────────────────
 C_B=$'\e[1;36m' C_R=$'\e[1;31m' C_G=$'\e[1;32m' C_Y=$'\e[1;33m' C_0=$'\e[0m'
-ORDER=(gpu services ollamagpu snapper caelestia plugins bluetooth keybinds containers ollama llm mcconfig flightdeck playwright opencode)
+ORDER=(gpu services ollamagpu snapper caelestia plugins bluetooth keybinds containers ollama llm mcconfig flightdeck gliff playwright tailscale opencode)
 declare -A TITLE=(
   [gpu]="Graphics drivers + Ollama backend"      [services]="Starting and enabling services"
   [ollamagpu]="Ollama GPU access + diagnostics"  [snapper]="Btrfs snapshots (snapper + snap-pac)"
   [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"
   [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
   [llm]="web_chat_ollama scripts -> ~/llm"
-  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"
+  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"
   [opencode]="opencode AI CLI"                   [plugins]="Caelestia shell plugins")
 
 fix_shell() {

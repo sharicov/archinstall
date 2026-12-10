@@ -123,7 +123,9 @@ Unattended by default; run `bash ~/archpost.sh --ask` to get menus back. Finishe
 | `llm` | Copies `chat_web.py` and `index.html` from [sharicov/web_chat_ollama](https://github.com/sharicov/web_chat_ollama) into `~/llm` (list is `LLM_FILES` at the top of `archpost.sh`) |
 | `mcconfig` | Runs [sharicov/mc_config](https://github.com/sharicov/mc_config): Midnight Commander skin, hotlist, `.exe` via gamescope + umu, ROM and archive associations, VirusTotal menu entry |
 | `flightdeck` | `yay -S astra-flightdeck`: FlightDeck, a Hyprland / Caelestia configuration manager (Qt 6, builds from source, so it takes a while; set `FLIGHTDECK_PKG=astra-flightdeck-bin` at the top of `archpost.sh` for the precompiled package) |
+| `gliff` | Clones [omacom/gliff](https://github.com/omacom/gliff) and runs its `bin/install --noconfirm` (makepkg, builds with cargo): Hyprland remote desktop over SSH, `gliff user@host`. Install it on both machines (the remote one runs `gliff-server`) |
 | `playwright` | `playwright install firefox` |
+| `tailscale` | `pacman -S tailscale`, `systemctl enable --now tailscaled`, `tailscale up --operator=$USER` (prints a login URL for your browser; skipped if already logged in) |
 | `opencode` | Installs the opencode CLI (it is also installed at the start of the script and by the installer, so the failure menu can use it) |
 
 Change the models in the `MODELS=` line at the top of `archpost.sh`. The repositories for `keybinds` and `mcconfig` are `KEYBIND_MENU_REPO` and `MC_CONFIG_REPO` in the same block.
