@@ -192,6 +192,8 @@ HYPE_REPO=https://github.com/omacom/hype.git      # Markdown presentations (PDF 
 HYPE_DIR=$HOME/.local/share/hype
 THEMES_REPO=https://github.com/bjarneo/100-themes  # 100 Omarchy themes x 5 variants for Hype; the clone is about 4 GB (backgrounds)
 THEMES_DIR=$HOME/.local/share/100-themes
+PDF_HANDLER=signed.desktop   # default PDF app (jsignpdf.desktop would be JSignPdf)
+PDF_REMOVE='chromium.desktop;google-chrome.desktop;google-chrome-stable.desktop;google-chrome-beta.desktop;google-chrome-unstable.desktop;org.chromium.Chromium.desktop'   # browsers dropped from the PDF "Open With" list
 GLIFF_REPO=https://github.com/omacom/gliff.git   # Hyprland remote desktop over SSH (built with makepkg via its bin/install)
 FLIGHTDECK_PKG=astra-flightdeck   # AUR: Hyprland/Caelestia config manager (builds from source; astra-flightdeck-bin is precompiled)
 MC_CONFIG_REPO=https://github.com/sharicov/mc_config         # Midnight Commander setup for games/ROMs (runs mc_config.sh)
@@ -823,14 +825,81 @@ step_mousepad() {
     || { echo "text/plain is not associated with Mousepad."; exit 1; }
 }
 
+# Pins one MIME type to one app in EVERY mimeapps list that applies to this user, and removes the given apps from that
+# type's candidate list. Every reader (GIO file managers such as Thunar, xdg-open / Chromium, cosmic-files) ends up in
+# these files, but they differ in which one wins: ~/.config/<desktop>-mimeapps.list beats ~/.config/mimeapps.list, which
+# beats the deprecated ~/.local/share/applications/mimeapps.list that some apps still read and write.
+#   usage: mimeapps_pin MIME HANDLER.desktop "removed1.desktop;removed2.desktop"
+mimeapps_pin() {
+  local cfg=${XDG_CONFIG_HOME:-$HOME/.config} f
+  local -a files=("$cfg/mimeapps.list")
+  for f in "$cfg"/*-mimeapps.list "${XDG_DATA_HOME:-$HOME/.local/share}/applications/mimeapps.list"; do
+    [[ -f $f ]] && files+=("$f")
+  done
+  mkdir -p "$cfg"
+  python3 - "$1" "$2" "$3" "${files[@]}" <<'MIMEPY'
+import os, re, sys
+mime, handler = sys.argv[1], sys.argv[2]
+remove = [x for x in sys.argv[3].split(';') if x and x != handler]
+split = lambda v: [x for x in v.split(';') if x]
+for path in sys.argv[4:]:
+    text = open(path).read() if os.path.exists(path) else ''
+    pre, secs, cur = [], [], None
+    for line in text.split('\n'):
+        m = re.match(r'^\[(.+)\]\s*$', line)
+        if m:
+            cur = [m.group(1), []]; secs.append(cur)
+        elif cur is None:
+            pre.append(line)
+        else:
+            cur[1].append(line)
+    def section(name):
+        for s in secs:
+            if s[0] == name:
+                return s
+        s = [name, []]; secs.append(s); return s
+    def setkey(name, fn, fmt):
+        s = section(name)
+        idx = next((i for i, l in enumerate(s[1]) if l.startswith(mime + '=')), None)
+        old = split(s[1][idx].split('=', 1)[1]) if idx is not None else []
+        line = mime + '=' + fmt(fn(old))
+        if idx is None:
+            s[1].append(line)
+        else:
+            s[1][idx] = line
+    setkey('Default Applications', lambda o: [handler], lambda v: v[0])
+    # GLib rejects [Added/Removed Associations] in <desktop>-mimeapps.list: only the plain mimeapps.list may have them
+    if os.path.basename(path) == 'mimeapps.list':
+        setkey('Added Associations', lambda o: [handler] + [x for x in o if x != handler and x not in remove],
+               lambda v: ';'.join(v) + ';')
+        setkey('Removed Associations', lambda o: remove + [x for x in o if x not in remove and x != handler],
+               lambda v: ';'.join(v) + ';')
+    out = '\n'.join(pre).rstrip('\n')
+    out = (out + '\n\n' if out else '') + '\n\n'.join(
+        '[' + n + ']\n' + '\n'.join(l for l in ls if l.strip()) for n, ls in secs) + '\n'
+    open(path, 'w').write(out)
+    print('   pinned', mime, '->', handler, 'in', path)
+MIMEPY
+}
+
 step_signed() {
   yay -S --needed "${YAY_OPTS[@]}" signed
   command -v signed >/dev/null || { echo "signed was not installed."; exit 1; }
-  sudo pacman -S --needed --noconfirm xdg-utils
-  [[ -f /usr/share/applications/signed.desktop ]] || { echo "signed.desktop not found."; exit 1; }
-  xdg-mime default signed.desktop application/pdf   # PDF files open in Signed
-  grep -qx 'application/pdf=signed.desktop' "${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list" \
-    || { echo "application/pdf is not associated with Signed."; exit 1; }
+  sudo pacman -S --needed --noconfirm python xdg-utils glib2   # python: stdlib only (mimeapps_pin); glib2: gio
+  [[ -f /usr/share/applications/$PDF_HANDLER ]] || { echo "$PDF_HANDLER not found in /usr/share/applications."; exit 1; }
+  # xdg layer (xdg-open, Chromium's "Open downloaded file") and GIO layer (Thunar and other GTK file managers):
+  # both write ~/.config/mimeapps.list; failures are not fatal because mimeapps_pin writes the same data below
+  xdg-mime default "$PDF_HANDLER" application/pdf || true
+  # (gio refuses a .desktop whose Exec= program is not an executable it finds: "Failed to load info for handler")
+  gio mime application/pdf "$PDF_HANDLER" >/dev/null || true
+  # the files themselves: Default + Added (first) + Removed (browsers), in every list that applies, written last
+  mimeapps_pin application/pdf "$PDF_HANDLER" "$PDF_REMOVE"
+  # verify what GIO resolves (the layer Thunar uses)
+  local info; info=$(gio mime application/pdf 2>/dev/null || true)
+  grep -qm1 "^Default application.*$PDF_HANDLER" <<<"$info" \
+    || { echo "GIO does not resolve $PDF_HANDLER as the PDF default:"; echo "$info"; exit 1; }
+  grep -qiE 'chromium|chrome' <<<"$info" && echo "   note: a Chromium/Chrome entry still shows in 'gio mime application/pdf' (see PDF_REMOVE)."
+  echo "PDFs open in $PDF_HANDLER (check: gio mime application/pdf)"
 }
 
 step_hype() {
