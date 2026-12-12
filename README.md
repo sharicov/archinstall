@@ -124,6 +124,10 @@ Unattended by default; run `bash ~/archpost.sh --ask` to get menus back. Finishe
 | `mcconfig` | Runs [sharicov/mc_config](https://github.com/sharicov/mc_config): Midnight Commander skin, hotlist, `.exe` via gamescope + umu, ROM and archive associations, VirusTotal menu entry |
 | `flightdeck` | `yay -S astra-flightdeck`: FlightDeck, a Hyprland / Caelestia configuration manager (Qt 6, builds from source, so it takes a while; set `FLIGHTDECK_PKG=astra-flightdeck-bin` at the top of `archpost.sh` for the precompiled package) |
 | `gliff` | Clones [omacom/gliff](https://github.com/omacom/gliff) and runs its `bin/install --noconfirm` (makepkg, builds with cargo): Hyprland remote desktop over SSH, `gliff user@host`. Install it on both machines (the remote one runs `gliff-server`) |
+| `mousepad` | `yay -S mousepad`, then `xdg-mime default org.xfce.mousepad.desktop text/plain`: text files open in Mousepad |
+| `signed` | `yay -S signed` (PDF editor from Omarchy), then `xdg-mime default signed.desktop application/pdf`: PDF files open in Signed |
+| `hype` | Installs the build dependencies, clones [omacom/hype](https://github.com/omacom/hype) to `~/.local/share/hype` (must stay, the launcher rebuilds from it), runs `bin/build` and `bin/install-dev` ("Hype (Development)" launcher entry), and links `~/.local/bin/hype`. Needs Qt 6.9 or newer. Markdown presentations, export to PDF / PowerPoint |
+| `themes100` | Clones [bjarneo/100-themes](https://github.com/bjarneo/100-themes) (`--depth 1`, about 4 GB) to `~/.local/share/100-themes` and runs `./install.sh --all` into `~/.config/omarchy/themes` for Hype's theme picker |
 | `playwright` | `playwright install firefox` |
 | `tailscale` | `pacman -S tailscale`, `systemctl enable --now tailscaled`, `tailscale up --operator=$USER` (prints a login URL for your browser; skipped if already logged in) |
 | `opencode` | Installs the opencode CLI (it is also installed at the start of the script and by the installer, so the failure menu can use it) |

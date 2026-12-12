@@ -188,6 +188,10 @@ command -v yay >/dev/null || { echo "yay not found (install it first)."; exit 1;
 OLLAMA_PIN="0.40.14-1"
 LLM_FILES=(chat_web.py index.html)   # files of sharicov/web_chat_ollama copied to ~/llm (add more names here)
 KEYBIND_MENU_REPO=https://github.com/sharicov/keybind-menu   # searchable Hyprland shortcut menu (runs its install.sh)
+HYPE_REPO=https://github.com/omacom/hype.git      # Markdown presentations (PDF / PowerPoint export); built in place, the checkout must stay
+HYPE_DIR=$HOME/.local/share/hype
+THEMES_REPO=https://github.com/bjarneo/100-themes  # 100 Omarchy themes x 5 variants for Hype; the clone is about 4 GB (backgrounds)
+THEMES_DIR=$HOME/.local/share/100-themes
 GLIFF_REPO=https://github.com/omacom/gliff.git   # Hyprland remote desktop over SSH (built with makepkg via its bin/install)
 FLIGHTDECK_PKG=astra-flightdeck   # AUR: Hyprland/Caelestia config manager (builds from source; astra-flightdeck-bin is precompiled)
 MC_CONFIG_REPO=https://github.com/sharicov/mc_config         # Midnight Commander setup for games/ROMs (runs mc_config.sh)
@@ -223,6 +227,10 @@ bluetooth|Bluetooth: service, blueman tray applet (autostart), Caelestia shell r
 mcconfig|mc_config: Midnight Commander for games and ROMs|on
 flightdeck|FlightDeck: Hyprland / Caelestia configuration manager (AUR)|on
 gliff|gliff: Hyprland remote desktop over SSH (built from source)|on
+mousepad|Mousepad text editor, default for text files|on
+signed|Signed: PDF editor from Omarchy (default for PDF files)|on
+hype|Hype: Markdown presentations, export to PDF / PowerPoint (built from source)|on
+themes100|100 Omarchy themes for Hype (about 4 GB download, plus the installed copies)|on
 tailscale|Tailscale: install, enable tailscaled, log in (opens a login URL)|on
 opencode|Install opencode (AI CLI for fixing the OS)|on
 plugins|Caelestia shell plugins (right after caelestia install, same session)|on'
@@ -806,6 +814,56 @@ step_gliff() {
   echo "gliff installed: gliff user@host   (--output DP-1 mirrors one screen, --headless gives a private one)"
 }
 
+step_mousepad() {
+  yay -S --needed "${YAY_OPTS[@]}" mousepad
+  sudo pacman -S --needed --noconfirm xdg-utils   # xdg-mime
+  [[ -f /usr/share/applications/org.xfce.mousepad.desktop ]] || { echo "org.xfce.mousepad.desktop not found."; exit 1; }
+  xdg-mime default org.xfce.mousepad.desktop text/plain   # written to ~/.config/mimeapps.list
+  grep -qx 'text/plain=org.xfce.mousepad.desktop' "${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list" \
+    || { echo "text/plain is not associated with Mousepad."; exit 1; }
+}
+
+step_signed() {
+  yay -S --needed "${YAY_OPTS[@]}" signed
+  command -v signed >/dev/null || { echo "signed was not installed."; exit 1; }
+  sudo pacman -S --needed --noconfirm xdg-utils
+  [[ -f /usr/share/applications/signed.desktop ]] || { echo "signed.desktop not found."; exit 1; }
+  xdg-mime default signed.desktop application/pdf   # PDF files open in Signed
+  grep -qx 'application/pdf=signed.desktop' "${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list" \
+    || { echo "application/pdf is not associated with Signed."; exit 1; }
+}
+
+step_hype() {
+  # Built in place: the launcher from bin/install-dev points at this checkout (bin/dev rebuilds it when opened),
+  # so $HYPE_DIR must stay. Dependencies are the ones of the omarchy-pkgs PKGBUILD; Qt 6.9 or newer is required.
+  sudo pacman -S --needed --noconfirm git cmake gcc make pkgconf python ffmpeg hicolor-icon-theme \
+    qt6-base qt6-declarative qt6-multimedia qt6-imageformats qt6-svg qt6-wayland \
+    source-highlight zlib libwebp xdg-desktop-portal libnotify
+  local qt; qt=$(pkg-config --modversion Qt6Core 2>/dev/null || echo 0)
+  if [[ $(printf '%s\n6.9\n' "$qt" | sort -V | head -n1) != 6.9 ]]; then
+    echo "Hype needs Qt 6.9 or newer, found: $qt (update the system first: sudo pacman -Syu)"; exit 1
+  fi
+  if [[ -d $HYPE_DIR/.git ]]; then git -C "$HYPE_DIR" pull --ff-only
+  else git clone "$HYPE_REPO" "$HYPE_DIR"; fi
+  ( cd "$HYPE_DIR" && ./bin/build && ./bin/install-dev )   # launcher entry: "Hype (Development)"
+  [[ -x $HYPE_DIR/build/hype ]] || { echo "Hype build failed: $HYPE_DIR/build/hype is missing."; exit 1; }
+  # so that "hype open file.md" works from any directory
+  mkdir -p "$HOME/.local/bin"
+  ln -sf "$HYPE_DIR/build/hype" "$HOME/.local/bin/hype"
+  command -v fish >/dev/null && fish -c "fish_add_path $HOME/.local/bin" || true
+  echo "Hype installed: run  hype open $HYPE_DIR/examples/welcome.md"
+}
+
+step_themes100() {
+  # Hype lists the themes of ~/.config/omarchy/themes. --depth 1 because the backgrounds are huge.
+  # install.sh copies every theme (5 variants each) there and can be re-run; "./install.sh --all --link" would link instead.
+  command -v git >/dev/null || sudo pacman -S --needed --noconfirm git
+  if [[ -d $THEMES_DIR/.git ]]; then git -C "$THEMES_DIR" pull --ff-only
+  else git clone --depth 1 "$THEMES_REPO" "$THEMES_DIR"; fi
+  ( cd "$THEMES_DIR" && ./install.sh --all )
+  compgen -G "$HOME/.config/omarchy/themes/*" >/dev/null || { echo "No themes were installed."; exit 1; }
+}
+
 step_tailscale() {
   # Needs a web browser: "tailscale up" prints a login URL that you open in Firefox (or any browser)
   sudo pacman -S --needed --noconfirm tailscale
@@ -864,14 +922,14 @@ EOF
 
 # ─────────────────────────────── run ──────────────────────────────────────────
 C_B=$'\e[1;36m' C_R=$'\e[1;31m' C_G=$'\e[1;32m' C_Y=$'\e[1;33m' C_0=$'\e[0m'
-ORDER=(gpu services ollamagpu snapper caelestia plugins bluetooth keybinds containers ollama llm mcconfig flightdeck gliff playwright tailscale opencode)
+ORDER=(gpu services ollamagpu snapper caelestia plugins bluetooth keybinds containers ollama llm mcconfig flightdeck gliff mousepad signed hype themes100 playwright tailscale opencode)
 declare -A TITLE=(
   [gpu]="Graphics drivers + Ollama backend"      [services]="Starting and enabling services"
   [ollamagpu]="Ollama GPU access + diagnostics"  [snapper]="Btrfs snapshots (snapper + snap-pac)"
   [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"
   [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
   [llm]="web_chat_ollama scripts -> ~/llm"
-  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"
+  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"  [mousepad]="Mousepad (text editor)"  [signed]="Signed (PDF editor)"  [hype]="Hype (presentations)"  [themes100]="100 Omarchy themes"
   [opencode]="opencode AI CLI"                   [plugins]="Caelestia shell plugins")
 
 fix_shell() {
