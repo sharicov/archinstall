@@ -12,14 +12,21 @@
 # First login: started automatically by the installer (--firstrun): 30 s countdown (Enter = now, c = cancel)
 # when online, otherwise the Wi-Fi menu first.
 # Resumable: finished steps are remembered in ~/.local/state/archpost.done.
+# Existing system (every run that is not the first login): each step is probed first (read-only); you see what is
+# already there, what is missing and what is in conflict, and decide per step. Flags: --existing / --fresh force a mode,
+# --yes asks nothing (installs what is missing, skips conflicts), --update also refreshes what is already ok.
 # Extras: keybind-menu (sharicov/keybind-menu, SUPER + ALT + K) and mc_config (sharicov/mc_config) are cloned from GitHub
 # and run by their own installers; keybind-menu runs after the Caelestia steps because it needs Caelestia's Lua config.
 # Caelestia: "caelestia install" runs first, then the plugin step in the same session
 # (caelestia-shell is replaced by caelestia-shell-plugins-git and the new shell is loaded at once).
 # ──────────────────────────────────────────────────────────────────────────────
 set -u
-AUTO=1 FIRSTRUN=0
-for a in "$@"; do case $a in --ask) AUTO=0 ;; --firstrun) FIRSTRUN=1 ;; esac; done
+AUTO=1 FIRSTRUN=0 MODE_FORCE="" YES=0 UPDATE=0
+for a in "$@"; do case $a in
+  --ask) AUTO=0 ;; --firstrun) FIRSTRUN=1 ;; --fresh) MODE_FORCE=fresh ;; --existing) MODE_FORCE=existing ;;
+  --yes) YES=1 ;; --update) UPDATE=1 ;;
+  -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
+esac; done
 chmod +x "$0" 2>/dev/null || true
 [[ $EUID -ne 0 ]] || { echo "Run as your normal user, not root."; exit 1; }
 STATE=$HOME/.local/state/archpost.done
@@ -208,6 +215,7 @@ CAELESTIA_RULES=(
   'diffs to show'                  ''
   'remove make dependencies'       'y'    # Remove make dependencies after install [y/N]
   'import\?'                       'y'    # PGP keys
+  'remove caelestia-shell-plugins-git\?'  'y'   # repo caelestia-shell replaces the plugins build; the plugins step puts it back
   'proceed with installation'      ''     # asked twice (or more): Enter every time
 )
 MODELS="qwen3.5:9b qwen3-coder"   # space-separated tags from ollama.com/library
@@ -278,6 +286,24 @@ init_sel "$SVC_LIST" SVC
 
 done_before() { grep -qx "$1" "$STATE"; }
 for k in "${!STEP[@]}"; do done_before "$k" && STEP[$k]=off; done
+
+# What was chosen in archinstall.sh (it writes this file into the new home). Without it (older install, other
+# installer) the answer comes from what is actually installed.
+CHOICES=$HOME/.local/state/archinstall.choices
+chose() { [[ -f $CHOICES ]] && grep -qx "$1=$2" "$CHOICES"; }       # chose pkg docker, chose svc ollama
+wants_pkg() { if [[ -f $CHOICES ]]; then chose pkg "$1"; else pacman -Q "$1" &>/dev/null; fi; }
+# step defaults follow those choices (any step can still be switched on in the menu)
+declare -A NOWANT=()            # steps whose package you did not choose in archinstall (also used by the existing-system menu)
+nowant() { local i; for i in "$@"; do STEP[$i]=off; NOWANT[$i]=1; done; }
+wants_pkg caelestia-cli     || nowant caelestia plugins keybinds
+wants_pkg docker            || nowant containers
+wants_pkg python-playwright || nowant playwright
+wants_pkg mc                || nowant mcconfig
+# "caelestia install" pulls the repo caelestia-shell, which replaces the plugins build: the plugins step must run
+# again whenever the shell is not the plugins build, whatever the done-list says
+if wants_pkg caelestia-cli; then
+  if [[ ${STEP[caelestia]} == on ]] || ! pacman -Q caelestia-shell-plugins-git &>/dev/null; then STEP[plugins]=on; fi
+fi
 
 dlg() { dialog "$@" 2>&1 >/dev/tty; }
 msg() { dialog --msgbox "$1" 10 66 >/dev/tty; }
@@ -354,18 +380,365 @@ auto_gpu() {  # unattended GPU choice
 }
 
 
+# step order and titles (used by the existing-system scan and by the runner)
+ORDER=(gpu services ollamagpu snapper caelestia plugins bluetooth keybinds containers ollama llm mcconfig flightdeck gliff mousepad signed hype themes100 playwright tailscale opencode)
+declare -A TITLE=(
+  [gpu]="Graphics drivers + Ollama backend"      [services]="Starting and enabling services"
+  [ollamagpu]="Ollama GPU access + diagnostics"  [snapper]="Btrfs snapshots (snapper + snap-pac)"
+  [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"
+  [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
+  [llm]="web_chat_ollama scripts -> ~/llm"
+  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"  [mousepad]="Mousepad (text editor)"  [signed]="Signed (PDF editor)"  [hype]="Hype (presentations)"  [themes100]="100 Omarchy themes"
+  [opencode]="opencode AI CLI"                   [plugins]="Caelestia shell plugins")
+
+# ───────────────── existing system: scan, conflicts, per-step decisions ─────────────────
+# A first login after archinstall.sh (--firstrun, or the pending marker) is a FRESH system: everything runs unattended
+# as before. Any other run is an UPDATE of an existing system: every step is probed read-only (no sudo, no network),
+# you see what is there, what is missing and what is in conflict, and you decide per step.
+#   --existing / --fresh   force a mode          --yes     no questions (install what is missing, skip conflicts)
+#   --update               also refresh steps that are already ok (AUR packages are reinstalled, checkouts pulled)
+PENDING=$HOME/.local/state/archpost.pending
+EXISTING=1
+{ (( FIRSTRUN )) || [[ -f $PENDING ]]; } && EXISTING=0
+[[ $MODE_FORCE == fresh ]] && EXISTING=0
+[[ $MODE_FORCE == existing ]] && EXISTING=1
+{ [[ -t 0 && -t 1 ]] && command -v dialog >/dev/null; } || YES=1     # no terminal: never ask
+
+declare -A PST=() PINFO=() PCONF=() ACTION=() RES=()
+declare -a KEPT=()
+SOFTKEEP=" mousepad signed "      # "keep" for these still runs the step: it installs the package, only the association stays
+YNEED=(--needed)                  # AUR installs: --needed normally, nothing (= reinstall) for an update
+
+st()   { PST[$1]=$2; PINFO[$1]=$3; }                       # st ID missing|ok|partial|conflict "text"
+inst() { pacman -Q "$1" &>/dev/null; }
+mime_default() {                  # current [Default Applications] entry of a MIME type (first desktop file)
+  awk -v k="$1" '/^\[/{s=$0} s=="[Default Applications]" && index($0,k"=")==1 {sub(/^[^=]*=/,""); sub(/;.*/,""); print; exit}' \
+    "${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list" 2>/dev/null
+}
+svc_units() {                     # units the services step enables: chosen in archinstall, else the SVC defaults
+  local u
+  if [[ -f $CHOICES ]]; then sed -n 's/^svc=//p' "$CHOICES" | grep -v -x -E 'NetworkManager|iwd|greetd' || true
+  else for u in "${!SVC[@]}"; do [[ ${SVC[$u]} == on ]] && echo "$u"; done; fi
+}
+
+probe_gpu() {
+  local det c k d s; local -a miss=() wrong=()
+  det=$(detect_gpu)
+  case $det in amd) c=radeon ;; nvidia) c=nvidia ;; intel) c=intel ;; *) st gpu ok "no NVIDIA/AMD/Intel GPU detected: nothing to do"; return ;; esac
+  [[ $c == nvidia ]] && nvidia_is_legacy && c=nvidia_legacy
+  local -n D="GPU_$c"
+  while IFS='|' read -r k d s; do
+    if [[ -n $k && $s == on ]]; then inst "$k" || miss+=("$k"); fi
+  done <<<"$D"
+  case ${c%%_*} in
+    radeon) inst ollama-cuda && wrong+=(ollama-cuda) ;;
+    nvidia) inst ollama-rocm && wrong+=(ollama-rocm) ;;
+    intel)  inst ollama-cuda && wrong+=(ollama-cuda); inst ollama-rocm && wrong+=(ollama-rocm) ;;
+  esac
+  if ((${#wrong[@]})); then
+    st gpu conflict "$c GPU, but ${wrong[*]} (another vendor's Ollama backend) is installed"
+    PCONF[gpu]=$'replace|Remove '"${wrong[*]}"$' and install the right drivers\nkeep|Keep what is installed, skip this step'
+  elif ((${#miss[@]})); then st gpu partial "missing: ${miss[*]}"
+  else st gpu ok "$c drivers and Ollama backend installed"; fi
+}
+
+probe_services() {
+  local u; local -a down=() absent=()
+  for u in $(svc_units); do
+    systemctl cat "$u" &>/dev/null || { absent+=("$u"); continue; }
+    if ! { systemctl is-active --quiet "$u" && systemctl is-enabled --quiet "$u"; }; then down+=("$u"); fi
+  done
+  if ((${#down[@]})); then st services partial "not enabled or not running: ${down[*]}"
+  elif ((${#absent[@]})); then st services ok "all running (not installed: ${absent[*]})"
+  else st services ok "all chosen services run"; fi
+}
+
+probe_ollamagpu() {
+  id ollama &>/dev/null || { st ollamagpu missing "no ollama user (the graphics step installs Ollama)"; return; }
+  local g; g=$(id -nG ollama 2>/dev/null)
+  if [[ -f /etc/systemd/system/ollama.service.d/gpu.conf && " $g " == *" render "* && " $g " == *" video "* ]]; then
+    st ollamagpu ok "service drop-in and render/video groups are set"
+  else st ollamagpu partial "GPU access for the ollama service is not set up"; fi
+}
+
+probe_snapper() {
+  if [[ $(findmnt -no FSTYPE / 2>/dev/null) != btrfs ]]; then st snapper ok "root is not btrfs: not applicable"; return; fi
+  inst snapper || { st snapper missing "snapper is not installed"; return; }
+  if [[ -f /etc/snapper/configs/root ]] && inst snap-pac; then st snapper ok "root config and snap-pac present"
+  else st snapper partial "snapper installed, root config or snap-pac missing"; fi
+}
+
+probe_caelestia() {
+  local H=$HOME/.config/hypr T=$HOME/.local/state/caelestia/dots/hypr
+  inst caelestia-cli || { st caelestia missing "caelestia-cli is not installed"; return; }
+  if [[ -L $H && $(readlink -f "$H") == "$(readlink -f "$T")" ]]; then st caelestia ok "installed, ~/.config/hypr links to the Caelestia dots"
+  elif [[ -e $H || -L $H ]]; then
+    st caelestia conflict "~/.config/hypr is not the Caelestia link (your own config?)"
+    PCONF[caelestia]=$'replace|Back it up (~/.config/hypr.bak.<time>) and link the Caelestia config\nkeep|Keep it, skip this step'
+  else st caelestia partial "caelestia-cli installed, config not linked"; fi
+}
+
+probe_plugins() {
+  local p=0 s=0; inst caelestia-shell-plugins-git && p=1; inst caelestia-shell && s=1
+  if ((s)); then
+    st plugins conflict "the repo caelestia-shell is installed; the plugins build replaces it"
+    PCONF[plugins]=$'replace|Remove caelestia-shell, install caelestia-shell-plugins-git, reload the shell\nkeep|Keep the repo shell (no plugins), skip this step'
+  elif ((p)); then st plugins ok "plugins build installed, repo shell absent"
+  else st plugins missing "no Caelestia shell installed"; fi
+}
+
+probe_bluetooth() {
+  local f=$HOME/.config/caelestia/hypr-user.lua; local -a m=() pk=()
+  inst bluez || pk+=(bluez); inst bluez-utils || pk+=(bluez-utils); inst blueman || pk+=(blueman)
+  if ((${#pk[@]} == 3)); then st bluetooth missing "bluez, bluez-utils and blueman are not installed"; return; fi
+  m+=("${pk[@]}")
+  systemctl is-enabled --quiet bluetooth || m+=("service not enabled")
+  systemctl is-active --quiet bluetooth || m+=("service not running")
+  grep -qs 'blueman-applet' "$f" || m+=("applet autostart")
+  if ((${#m[@]})); then st bluetooth partial "missing: ${m[*]}"; else st bluetooth ok "installed, service running, applet autostarts"; fi
+}
+
+probe_keybinds() {
+  local f=$HOME/.config/caelestia/hypr-user.lua
+  if [[ -x $HOME/.local/bin/keybind-menu ]] && grep -qs 'keybind-menu' "$f"; then st keybinds ok "installed, loader line in hypr-user.lua"
+  elif [[ -x $HOME/.local/bin/keybind-menu ]]; then st keybinds partial "installed, loader line missing in hypr-user.lua"
+  else st keybinds missing "not installed"; fi
+}
+
+probe_containers() {
+  command -v docker >/dev/null || { st containers missing "docker is not installed"; return; }
+  local names; names=$(docker ps -a --format '{{.Names}}' 2>/dev/null || sudo -n docker ps -a --format '{{.Names}}' 2>/dev/null || true)
+  local p=0 o=0; grep -qx portainer <<<"$names" && p=1; grep -qx open-webui <<<"$names" && o=1
+  if ((p && o)); then st containers ok "portainer and open-webui exist"
+  elif ((p || o)); then st containers partial "only one of portainer / open-webui exists"
+  else st containers missing "portainer and open-webui not found (or docker not reachable without sudo)"; fi
+}
+
+probe_ollama() {
+  command -v ollama >/dev/null || { st ollama missing "ollama is not installed"; return; }
+  local have m; local -a miss=()
+  have=$(timeout 8 ollama list 2>/dev/null | awk 'NR>1{print $1}')
+  if [[ -z $have ]]; then st ollama partial "no models listed (service not running, or none pulled)"; return; fi
+  for m in $MODELS; do grep -qxF "$m" <<<"$have" || grep -qxF "$m:latest" <<<"$have" || miss+=("$m"); done
+  if ((${#miss[@]})); then st ollama partial "models not pulled: ${miss[*]}"; else st ollama ok "all listed models are pulled"; fi
+}
+
+probe_llm() {
+  local f; local -a miss=()
+  for f in "${LLM_FILES[@]}"; do [[ -f $HOME/llm/$f ]] || miss+=("$f"); done
+  if ((${#miss[@]} == ${#LLM_FILES[@]})); then st llm missing "~/llm has none of the files"
+  elif ((${#miss[@]})); then st llm partial "missing in ~/llm: ${miss[*]}"
+  else st llm ok "~/llm has ${LLM_FILES[*]}"; fi
+}
+
+probe_mcconfig() {
+  if [[ -f $HOME/.config/mc/mc.ext.ini && -x $HOME/bin/umu-run-wrapper ]]; then st mcconfig ok "mc config and umu wrapper present"
+  elif [[ -e $HOME/.config/mc || -e $HOME/bin/umu-run-wrapper ]]; then st mcconfig partial "mc_config only partly applied"
+  else st mcconfig missing "not applied"; fi
+}
+
+probe_flightdeck() {
+  local v; local -a have=()
+  for v in astra-flightdeck astra-flightdeck-bin astra-flightdeck-git; do inst "$v" && have+=("$v"); done
+  if ((${#have[@]} == 0)); then st flightdeck missing "not installed"
+  elif [[ " ${have[*]} " == *" $FLIGHTDECK_PKG "* ]]; then st flightdeck ok "$FLIGHTDECK_PKG installed"
+  else
+    st flightdeck conflict "${have[*]} installed; this script installs $FLIGHTDECK_PKG (they exclude each other)"
+    PCONF[flightdeck]=$'replace|Replace '"${have[*]}"' with '"$FLIGHTDECK_PKG"$'\nkeep|Keep '"${have[*]}"$', skip this step'
+  fi
+}
+
+probe_gliff() { if inst gliff; then st gliff ok "gliff installed"; else st gliff missing "not installed"; fi; }
+
+probe_mousepad() {
+  inst mousepad || { st mousepad missing "mousepad is not installed"; return; }
+  local cur; cur=$(mime_default text/plain)
+  if [[ $cur == org.xfce.mousepad.desktop ]]; then st mousepad ok "installed, default for text files"
+  elif [[ -z $cur ]]; then st mousepad partial "installed, not the default for text files"
+  else
+    st mousepad conflict "text files currently open in $cur"
+    PCONF[mousepad]=$'replace|Make Mousepad the default for text files\nkeep|Keep '"$cur"$' as the default'
+  fi
+}
+
+probe_signed() {
+  inst signed || { st signed missing "signed is not installed"; return; }
+  local cur; cur=$(mime_default application/pdf)
+  if [[ $cur == "$PDF_HANDLER" ]]; then st signed ok "installed, default for PDF files"
+  elif [[ -z $cur ]]; then st signed partial "installed, not the default for PDF files"
+  else
+    st signed conflict "PDF files currently open in $cur"
+    PCONF[signed]=$'replace|Make '"$PDF_HANDLER"$' the default and drop Chromium/Chrome from the PDF list\nkeep|Keep '"$cur"$' as the default'
+  fi
+}
+
+probe_hype() {
+  local msg
+  if [[ ! -e $HYPE_DIR ]]; then st hype missing "not installed"; return; fi
+  if [[ ! -d $HYPE_DIR/.git ]]; then msg="$HYPE_DIR exists but is not a git checkout"
+  elif [[ -n $(git -C "$HYPE_DIR" status --porcelain --untracked-files=no 2>/dev/null) ]]; then msg="local changes in $HYPE_DIR"; fi
+  if [[ -n ${msg:-} ]]; then
+    st hype conflict "$msg"
+    PCONF[hype]=$'replace|Move it to <dir>.bak.<time> and install fresh\nkeep|Keep it as it is, skip this step'
+  elif [[ -x $HYPE_DIR/build/hype && -L $HOME/.local/bin/hype ]]; then st hype ok "built, linked in ~/.local/bin"
+  else st hype partial "checkout exists, not built or not linked"; fi
+}
+
+probe_themes100() {
+  local n; n=$(find "$HOME/.config/omarchy/themes" -maxdepth 2 -name .100-themes 2>/dev/null | wc -l)
+  if ((n >= 100)); then st themes100 ok "$n themes installed"
+  elif ((n > 0)); then st themes100 partial "only $n themes installed"
+  else st themes100 missing "not installed"; fi
+}
+
+probe_playwright() {
+  command -v playwright >/dev/null || { st playwright missing "playwright is not installed"; return; }
+  if compgen -G "$HOME/.cache/ms-playwright/firefox-*" >/dev/null; then st playwright ok "Firefox for Playwright is installed"
+  else st playwright missing "Firefox for Playwright is not installed"; fi
+}
+
+probe_tailscale() {
+  inst tailscale || { st tailscale missing "not installed"; return; }
+  systemctl is-enabled --quiet tailscaled || { st tailscale partial "installed, tailscaled not enabled"; return; }
+  if tailscale ip -4 &>/dev/null; then st tailscale ok "logged in ($(tailscale ip -4 2>/dev/null | head -n1))"
+  else st tailscale partial "enabled, not logged in (tailscale up)"; fi
+}
+
+probe_opencode() {
+  if command -v opencode >/dev/null || [[ -x $HOME/.opencode/bin/opencode ]]; then st opencode ok "installed"; else st opencode missing "not installed"; fi
+}
+
+scan_state() {
+  local id
+  for id in "${ORDER[@]}"; do
+    if declare -F "probe_$id" >/dev/null; then "probe_$id"; else st "$id" missing "(no check for this step)"; fi
+  done
+}
+
+state_tag() { case $1 in ok) echo "ok     " ;; missing) echo "missing" ;; partial) echo "partial" ;; conflict) echo "CONFLICT" ;; esac; }
+
+show_scan() {
+  local id c
+  echo; echo "════════ Existing system: what is already there ════════"
+  for id in "${ORDER[@]}"; do
+    case ${PST[$id]} in ok) c=$C_G ;; conflict) c=$C_R ;; *) c=$C_Y ;; esac
+    printf '%s%-9s%s %-11s %s\n' "$c" "$(state_tag "${PST[$id]}")" "$C_0" "$id" "${PINFO[$id]}"
+  done
+  echo
+}
+
+# dialog menu for one conflict: sets RES[id] (replace|keep) and returns 1 when the step must not run
+resolve_conflict() {
+  local id=$1 line k l c; local -a opts=()
+  while IFS='|' read -r k l; do [[ -n $k ]] && opts+=("$k" "$l"); done <<<"${PCONF[$id]}"
+  c=$(dlg --title "Conflict: ${TITLE[$id]%%:*}" --cancel-label "Skip step" \
+      --menu "${PINFO[$id]}\n\nWhat should happen?" 16 78 ${#opts[@]} "${opts[@]}") || c=keep
+  RES[$id]=$c
+  if [[ $c == keep && $SOFTKEEP != *" $id "* ]]; then KEPT+=("KEEP  $id (conflict: ${PINFO[$id]}; kept as it is)"); return 1; fi
+  return 0
+}
+
+existing_flow() {
+  local id s def out k lbl; local -a args=()
+  scan_state; show_scan
+  # defaults: a step you did not choose at install stays off; otherwise the state decides (ok = off, the rest = on)
+  for id in "${ORDER[@]}"; do
+    s=${PST[$id]}; def=on
+    [[ $s == ok ]] && def=off
+    (( UPDATE )) && [[ $s == ok ]] && def=on
+    [[ ${NOWANT[$id]:-0} == 1 ]] && def=off
+    STEP[$id]=$def
+  done
+  if (( ! YES )); then
+    for id in "${ORDER[@]}"; do
+      lbl=$(printf '%s  %s' "$(state_tag "${PST[$id]}")" "${PINFO[$id]}")
+      args+=("$id" "${lbl:0:64}" "${STEP[$id]}")
+    done
+    out=$(dlg --separate-output --title "Existing system: what should run?" --cancel-label "Quit" \
+        --checklist "ok = already there (select = update/reinstall)   missing/partial = install   CONFLICT = you decide next" \
+        24 80 15 "${args[@]}") || exit 0
+    for id in "${ORDER[@]}"; do STEP[$id]=off; done
+    while read -r k; do [[ -n $k ]] && STEP[$k]=on; done <<<"$out"
+  fi
+  for id in "${ORDER[@]}"; do
+    s=${PST[$id]}
+    if [[ ${STEP[$id]} != on ]]; then
+      [[ $s == ok ]] && KEPT+=("KEEP  $id (already there: ${PINFO[$id]})")
+      [[ $s == conflict && $YES == 1 && ${NOWANT[$id]:-0} != 1 ]] && KEPT+=("KEEP  $id (conflict skipped, run without --yes to decide: ${PINFO[$id]})")
+      continue
+    fi
+    case $s in
+      ok) ACTION[$id]=update ;;
+      conflict)
+        if (( YES )); then
+          RES[$id]=keep
+          if [[ $SOFTKEEP == *" $id "* ]]; then ACTION[$id]=install
+          else STEP[$id]=off; KEPT+=("KEEP  $id (conflict skipped, run without --yes to decide: ${PINFO[$id]})"); fi
+        else resolve_conflict "$id" && ACTION[$id]=install || STEP[$id]=off
+        fi ;;
+      *) ACTION[$id]=install ;;
+    esac
+  done
+  # steps that cannot work without another step's result are switched off with a note instead of failing
+  dep_off() { STEP[$1]=off; KEPT+=("KEEP  $1 ($2)"); }
+  if ! command -v ollama >/dev/null && [[ ${STEP[gpu]} != on ]]; then
+    [[ ${STEP[ollamagpu]} == on ]] && dep_off ollamagpu "Ollama is not installed and the graphics step is not running"
+    [[ ${STEP[ollama]} == on ]]    && dep_off ollama    "Ollama is not installed and the graphics step is not running"
+  fi
+  if [[ ${STEP[keybinds]} == on && ${STEP[caelestia]} != on && ! -f $HOME/.config/hypr/hyprland/keybinds.lua ]]; then
+    dep_off keybinds "needs the Caelestia config and the caelestia step is off"
+  fi
+  if [[ ${STEP[plugins]} == on && ${STEP[caelestia]} != on ]] && ! command -v caelestia >/dev/null; then
+    dep_off plugins "needs caelestia-cli and the caelestia step is off"
+  fi
+  # Without the installer's choices file nothing says which services you want, so nothing is enabled on its own:
+  # the installed-but-not-running ones are offered (none pre-selected); with --yes none are touched.
+  if [[ ${STEP[services]} == on && ! -f $CHOICES ]]; then
+    local data="" u d sdef
+    for u in "${!SVC[@]}"; do SVC[$u]=off; done
+    while IFS='|' read -r u d sdef; do
+      [[ -n $u ]] || continue
+      systemctl cat "$u" &>/dev/null || continue
+      if systemctl is-active --quiet "$u" && systemctl is-enabled --quiet "$u"; then continue; fi
+      data+="$u|$d|off"$'\n'
+    done <<<"$SVC_LIST"
+    if [[ -z $data ]]; then dep_off services "nothing to enable"
+    elif (( YES )); then dep_off services "no archinstall choices on this system: run without --yes to pick services"
+    else pick "Services to enable and start now (nothing is pre-selected)" "$data" SVC || STEP[services]=off
+    fi
+  fi
+  # ~/.config/caelestia/hypr-user.lua holds your layouts, monitors and the hooks of other steps (keybind-menu loader,
+  # blueman, FlightDeck's dofile): an existing file is only replaced when you say so
+  WRITE_HYPR=0
+  if [[ ${STEP[caelestia]} == on ]]; then
+    if [[ ! -e $HOME/.config/caelestia/hypr-user.lua ]]; then WRITE_HYPR=1
+    elif (( ! YES )); then
+      out=$(dlg --title "hypr-user.lua" --menu "~/.config/caelestia/hypr-user.lua already exists.\n\nReplacing it drops the lines other steps added (keybind-menu loader, blueman applet, FlightDeck)." 14 78 2 \
+          keep    "Keep my file (recommended)" \
+          replace "Replace it with this script's version (a backup is made)") || out=keep
+      [[ $out == replace ]] && WRITE_HYPR=1
+    fi
+  fi
+  clear
+}
+
 WRITE_HYPR=0
+if (( EXISTING )); then
+  existing_flow
+  echo "Existing system mode: $( (( YES )) && echo 'no questions (--yes)' || echo 'you decide per step')."
+fi
 if (( AUTO )); then
-  echo "Unattended mode (run with --ask for menus)."
+  (( EXISTING )) || echo "Unattended mode (run with --ask for menus)."
   if [[ ${STEP[gpu]} == on ]] && ! auto_gpu; then
     echo "No NVIDIA/AMD/Intel GPU detected (virtual GPU?): graphics step skipped."; STEP[gpu]=off
   fi
-  [[ ${STEP[caelestia]} == on ]] && WRITE_HYPR=1
+  (( EXISTING )) || { [[ ${STEP[caelestia]} == on ]] && WRITE_HYPR=1; }
 else
-  pick "Post-install steps (done steps are off by default)" "$STEP_LIST" STEP || exit 0
+  (( EXISTING )) || pick "Post-install steps (defaults follow your archinstall choices; done steps are off)" "$STEP_LIST" STEP || exit 0
   if [[ ${STEP[gpu]} == on ]]; then choose_gpu || STEP[gpu]=off; fi
-  if [[ ${STEP[services]} == on ]]; then pick "Services to enable and start now" "$SVC_LIST" SVC || exit 0; fi
-  if [[ ${STEP[caelestia]} == on ]]; then
+  # with the choices file the services come from archinstall (no second menu)
+  if [[ ${STEP[services]} == on && ! -f $CHOICES ]]; then pick "Services to enable and start now" "$SVC_LIST" SVC || exit 0; fi
+  if [[ ${STEP[caelestia]} == on ]] && (( ! EXISTING )); then
     dialog --yesno "Write ~/.config/caelestia/hypr-user.lua (your keyboard layouts, monitors, workspaces)?\n\nAn existing file is backed up." 10 64 >/dev/tty && WRITE_HYPR=1
   fi
   if [[ ${STEP[ollama]} == on ]]; then
@@ -425,10 +798,16 @@ avoid_subnet_conflicts() {
 }
 
 step_services() {
-  local u f
+  local u f; local -a units=()
   avoid_subnet_conflicts
-  for u in "${!SVC[@]}"; do
-    [[ ${SVC[$u]} == on ]] || continue
+  if [[ -f $CHOICES ]]; then
+    # the services chosen in archinstall (units that did not exist yet at install time, like ollama, are done here);
+    # networking and the login manager already run: restarting them would cut the session
+    mapfile -t units < <(sed -n 's/^svc=//p' "$CHOICES" | grep -v -x -E 'NetworkManager|iwd|greetd' || true)
+  else
+    for u in "${!SVC[@]}"; do [[ ${SVC[$u]} == on ]] && units+=("$u"); done
+  fi
+  for u in "${units[@]}"; do
     if ! systemctl cat "$u" &>/dev/null; then echo "   skip $u (not installed)"; continue; fi
     f=$(systemctl show -p FragmentPath --value "$u" 2>/dev/null || true)
     if [[ -n $f ]] && ! grep -q '^\[Install\]' "$f"; then
@@ -455,12 +834,20 @@ step_gpu() {
   local -a pk=(); local k old
   for k in "${!GSEL[@]}"; do [[ ${GSEL[$k]} == on ]] && pk+=("$k"); done
   ((${#pk[@]})) || { echo "No GPU packages selected."; return 0; }
+  if [[ ${RES[gpu]:-} == replace ]]; then   # you chose to drop another vendor's Ollama backend
+    case $GPU_VENDOR in
+      radeon) old=$(pacman -Qq | grep -x 'ollama-cuda' || true) ;;
+      nvidia) old=$(pacman -Qq | grep -x 'ollama-rocm' || true) ;;
+      *)      old=$(pacman -Qq | grep -E -x 'ollama-(cuda|rocm)' || true) ;;
+    esac
+    [[ -z $old ]] || sudo pacman -Rdd --noconfirm $old
+  fi
   if [[ $GPU_LEGACY == 1 ]]; then
     # prebuilt CUDA 12 Ollama conflicts with the repo packages: remove those first (models in /var/lib/ollama stay)
     old=$(pacman -Qq | grep -E '^ollama(-cuda|-rocm|-vulkan)?$' || true)
     [[ -z $old ]] || sudo pacman -Rdd --noconfirm $old
   fi
-  yay -S --needed "${YAY_OPTS[@]}" "${pk[@]}"
+  yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" "${pk[@]}"
   if [[ $GPU_VENDOR == nvidia ]]; then
     printf 'options nvidia_drm modeset=1 fbdev=1\n' | sudo tee /etc/modprobe.d/nvidia.conf >/dev/null
     echo "NVIDIA: reboot before using the driver (the Hyprland session needs it loaded)."
@@ -513,7 +900,7 @@ step_ollamagpu() {
 }
 
 step_snapper() {
-  yay -S --needed "${YAY_OPTS[@]}" snapper snap-pac
+  yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" snapper snap-pac
   if sudo snapper list-configs | grep -q '^root'; then echo "root config already exists"; return 0; fi
   # standard procedure when /.snapshots is already a separate subvolume (@snapshots)
   mountpoint -q /.snapshots && sudo umount /.snapshots
@@ -590,7 +977,7 @@ PYEOF
 
 step_caelestia() {
   [[ -n ${WAYLAND_DISPLAY:-} ]] || { echo "Run this from a terminal inside the Hyprland session."; exit 1; }
-  yay -S --needed "${YAY_OPTS[@]}" caelestia-cli
+  yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" caelestia-cli
   if [[ $WRITE_HYPR == 1 ]]; then
     local f=$HOME/.config/caelestia/hypr-user.lua
     mkdir -p "${f%/*}"
@@ -679,6 +1066,13 @@ EOF
 step_containers() {
   local D=docker
   docker info &>/dev/null || D="sudo docker"
+  if [[ ${ACTION[containers]:-} == update ]]; then   # existing containers: pull newer images and restart them
+    local c img
+    for c in portainer open-webui; do
+      img=$($D inspect -f '{{.Config.Image}}' "$c" 2>/dev/null) || continue
+      $D pull "$img" || true; $D restart "$c" || true
+    done
+  fi
   $D ps -a --format '{{.Names}}' | grep -qx portainer || \
     $D run -d --name portainer --restart=always -p 9443:9443 \
       -v /var/run/docker.sock:/var/run/docker.sock -v portainer_data:/data portainer/portainer-ce
@@ -799,7 +1193,13 @@ step_mcconfig() {
 
 step_flightdeck() {
   # AUR package builds a Qt 6 / C++20 app from source, so it takes a while; build deps are removed afterwards (--removemake)
-  yay -S --needed "${YAY_OPTS[@]}" "$FLIGHTDECK_PKG"
+  if [[ ${RES[flightdeck]:-} == replace ]]; then   # the other variants exclude each other: remove them first
+    local o
+    for o in astra-flightdeck astra-flightdeck-bin astra-flightdeck-git; do
+      if [[ $o != "$FLIGHTDECK_PKG" ]] && inst "$o"; then sudo pacman -Rdd --noconfirm "$o"; fi
+    done
+  fi
+  yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" "$FLIGHTDECK_PKG"
   command -v flightdeck >/dev/null || { echo "flightdeck was not installed."; exit 1; }
   echo "FlightDeck installed: run  flightdeck  (CLI: flightdeck --help)"
 }
@@ -817,7 +1217,8 @@ step_gliff() {
 }
 
 step_mousepad() {
-  yay -S --needed "${YAY_OPTS[@]}" mousepad
+  yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" mousepad
+  if [[ ${RES[mousepad]:-} == keep ]]; then echo "keeping the current text-file association"; return 0; fi
   sudo pacman -S --needed --noconfirm xdg-utils   # xdg-mime
   [[ -f /usr/share/applications/org.xfce.mousepad.desktop ]] || { echo "org.xfce.mousepad.desktop not found."; exit 1; }
   xdg-mime default org.xfce.mousepad.desktop text/plain   # written to ~/.config/mimeapps.list
@@ -883,8 +1284,9 @@ MIMEPY
 }
 
 step_signed() {
-  yay -S --needed "${YAY_OPTS[@]}" signed
+  yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" signed
   command -v signed >/dev/null || { echo "signed was not installed."; exit 1; }
+  if [[ ${RES[signed]:-} == keep ]]; then echo "keeping the current PDF association"; return 0; fi
   sudo pacman -S --needed --noconfirm python xdg-utils glib2   # python: stdlib only (mimeapps_pin); glib2: gio
   [[ -f /usr/share/applications/$PDF_HANDLER ]] || { echo "$PDF_HANDLER not found in /usr/share/applications."; exit 1; }
   # xdg layer (xdg-open, Chromium's "Open downloaded file") and GIO layer (Thunar and other GTK file managers):
@@ -912,6 +1314,9 @@ step_hype() {
   if [[ $(printf '%s\n6.9\n' "$qt" | sort -V | head -n1) != 6.9 ]]; then
     echo "Hype needs Qt 6.9 or newer, found: $qt (update the system first: sudo pacman -Syu)"; exit 1
   fi
+  if [[ ${RES[hype]:-} == replace && -e $HYPE_DIR ]]; then   # not a clean checkout: keep it as a backup
+    mv "$HYPE_DIR" "$HYPE_DIR.bak.$(date +%s)"
+  fi
   if [[ -d $HYPE_DIR/.git ]]; then git -C "$HYPE_DIR" pull --ff-only
   else git clone "$HYPE_REPO" "$HYPE_DIR"; fi
   ( cd "$HYPE_DIR" && ./bin/build && ./bin/install-dev )   # launcher entry: "Hype (Development)"
@@ -927,23 +1332,36 @@ step_themes100() {
   # Hype lists the themes of ~/.config/omarchy/themes. --depth 1 because the backgrounds are huge.
   # install.sh copies every theme (5 variants each) there and can be re-run; "./install.sh --all --link" would link instead.
   command -v git >/dev/null || sudo pacman -S --needed --noconfirm git
-  if [[ -d $THEMES_DIR/.git ]]; then git -C "$THEMES_DIR" pull --ff-only
+  if [[ -d $THEMES_DIR/.git ]]; then git -C "$THEMES_DIR" pull --ff-only || echo "   (pull failed: using the existing checkout)"
   else git clone --depth 1 "$THEMES_REPO" "$THEMES_DIR"; fi
-  ( cd "$THEMES_DIR" && ./install.sh --all )
-  compgen -G "$HOME/.config/omarchy/themes/*" >/dev/null || { echo "No themes were installed."; exit 1; }
+  # install.sh exits 1 even when everything went well (its EXIT trap returns 1 when it runs from a clone), so its exit
+  # status is ignored: success is judged by the theme folders it marks with .100-themes (5 variants x 100 themes)
+  ( cd "$THEMES_DIR" && ./install.sh --all ) || echo "   (install.sh exit status ignored: checking the result)"
+  local n; n=$(find "$HOME/.config/omarchy/themes" -maxdepth 2 -name .100-themes 2>/dev/null | wc -l)
+  (( n >= 100 )) || { echo "Only $n themes were installed."; exit 1; }
+  echo "$n themes installed in ~/.config/omarchy/themes"
 }
 
 step_tailscale() {
   # Needs a web browser: "tailscale up" prints a login URL that you open in Firefox (or any browser)
   sudo pacman -S --needed --noconfirm tailscale
-  sudo systemctl enable --now tailscaled   # = start + enable
+  sudo systemctl enable tailscaled   # at every boot, whatever happens below
+  # The kernel may have been replaced earlier in this run (pacman -Syu in the caelestia step). The running kernel then
+  # has no modules on disk, "tun" cannot load and tailscaled dies at once (start-limit-hit). Only a reboot helps.
+  if ! sudo modprobe tun 2>/dev/null && [[ ! -e /dev/net/tun ]]; then
+    echo "The tun module cannot be loaded: the running kernel ($(uname -r)) was replaced by an update."
+    echo "tailscaled is enabled. Reboot, then run archpost.sh again: it continues here with the login (tailscale up)."
+    exit 75
+  fi
+  sudo systemctl reset-failed tailscaled 2>/dev/null || true
+  sudo systemctl start tailscaled
   local i
   for i in {1..20}; do [[ -S /var/run/tailscale/tailscaled.sock ]] && break; sleep 0.5; done
   if tailscale ip -4 &>/dev/null; then
     echo "Tailscale is already logged in: $(tailscale ip -4 | head -n1)"
   else
     echo "Open the login URL printed below in your browser ..."
-    timeout 600 sudo tailscale up --operator="$USER"   # --operator: later "tailscale ..." needs no sudo
+    timeout 600 sudo tailscale up --operator="${USER:-$(id -un)}"   # --operator: later "tailscale ..." needs no sudo
   fi
   tailscale ip -4 &>/dev/null || { echo "Tailscale is not logged in."; exit 1; }
   echo "Tailscale up: $(tailscale ip -4 | head -n1)"
@@ -954,6 +1372,7 @@ step_playwright() { playwright install firefox; }
 step_opencode() {
   if command -v opencode >/dev/null || [[ -x $HOME/.opencode/bin/opencode ]]; then
     echo "opencode is already installed."
+    [[ ${ACTION[opencode]:-} == update ]] && { opencode upgrade || true; }
   else
     curl -fsSL https://opencode.ai/v2/install | bash || yay -S --needed "${YAY_OPTS[@]}" opencode
   fi
@@ -970,13 +1389,27 @@ step_plugins() {
   if pacman -Q caelestia-shell-debug &>/dev/null; then sudo pacman -Rdd --noconfirm caelestia-shell-debug; fi
   if pacman -Q caelestia-shell &>/dev/null; then sudo pacman -Rdd --noconfirm caelestia-shell; fi
   yay -S "${YAY_OPTS[@]}" caelestia-shell-plugins-git
+  # the end state must be: plugins build installed, repo shell gone (a later install can pull the repo shell back)
+  pacman -Q caelestia-shell-plugins-git &>/dev/null || { echo "caelestia-shell-plugins-git is not installed."; exit 1; }
+  if pacman -Q caelestia-shell &>/dev/null; then
+    echo "caelestia-shell came back next to the plugins build: removing it and installing the plugins again"
+    sudo pacman -Rdd --noconfirm caelestia-shell
+    yay -S "${YAY_OPTS[@]}" caelestia-shell-plugins-git
+  fi
   # load the new shell right away: stop the old one, then start the new one detached
   caelestia shell -k || true
   caelestia shell -d
   # dynamic colours: the choice is stored by caelestia (it survives reboots); also re-applied at every
   # Hyprland start through hypr-user.lua, so it stays enabled whatever happens to the state file
-  sleep 5
-  caelestia scheme set -n dynamic || echo "   warning: could not set the dynamic scheme (run: caelestia scheme set -n dynamic)"
+  local i ok=0
+  for i in 1 2 3 4 5 6; do
+    sleep 5
+    caelestia scheme set -n dynamic &>/dev/null || true
+    if [[ $(caelestia scheme get -n 2>/dev/null) == dynamic ]]; then ok=1; break; fi
+    echo "   scheme is not 'dynamic' yet (attempt $i/6) ..."
+  done
+  ((ok)) || { echo "Could not set the dynamic scheme. Run: caelestia scheme set -n dynamic"; exit 1; }
+  echo "dynamic colour scheme is set"
   local f=$HOME/.config/caelestia/hypr-user.lua
   if [[ -f $f ]] && ! grep -q 'scheme set -n dynamic' "$f"; then
     cat >> "$f" <<'EOF'
@@ -991,16 +1424,6 @@ EOF
 
 # ─────────────────────────────── run ──────────────────────────────────────────
 C_B=$'\e[1;36m' C_R=$'\e[1;31m' C_G=$'\e[1;32m' C_Y=$'\e[1;33m' C_0=$'\e[0m'
-ORDER=(gpu services ollamagpu snapper caelestia plugins bluetooth keybinds containers ollama llm mcconfig flightdeck gliff mousepad signed hype themes100 playwright tailscale opencode)
-declare -A TITLE=(
-  [gpu]="Graphics drivers + Ollama backend"      [services]="Starting and enabling services"
-  [ollamagpu]="Ollama GPU access + diagnostics"  [snapper]="Btrfs snapshots (snapper + snap-pac)"
-  [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"
-  [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
-  [llm]="web_chat_ollama scripts -> ~/llm"
-  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"  [mousepad]="Mousepad (text editor)"  [signed]="Signed (PDF editor)"  [hype]="Hype (presentations)"  [themes100]="100 Omarchy themes"
-  [opencode]="opencode AI CLI"                   [plugins]="Caelestia shell plugins")
-
 fix_shell() {
   printf '\n%sShell: fix the problem, then type  exit  to return to this menu.%s\n' "$C_Y" "$C_0"
   PS1='(archpost fix) \w $ ' bash --noprofile --norc -i || true
@@ -1037,8 +1460,12 @@ for id in "${ORDER[@]}"; do
     printf '\n%s══════════════════════════════════════════════════════════════════════\n' "$C_B"
     printf '  STEP %d/%d: %s\n' "$n" "$total" "$CUR"
     printf '══════════════════════════════════════════════════════════════════════%s\n' "$C_0"
+    YNEED=(--needed); [[ ${ACTION[$id]:-install} == update ]] && YNEED=()
     if ensure_net; then ( set -eEuo pipefail; "step_$id" ); rc=$?; else rc=1; echo "No internet connection."; fi
     if ((rc == 0)); then echo "$id" >> "$STATE"; RESULT+=("OK    $id"); printf '%s✔ done: %s%s\n' "$C_G" "$CUR" "$C_0"; break; fi
+    if ((rc == 75)); then
+      RESULT+=("REBOOT $id (reboot, then run archpost.sh again)"); printf '%s↻ %s: needs a reboot first%s\n' "$C_Y" "$CUR" "$C_0"; break
+    fi
     fail_menu; act=$?
     case $act in
       0) echo "Retrying: $CUR" ;;
@@ -1051,5 +1478,8 @@ done
 
 echo; echo "════════ Summary ════════"
 printf '%s\n' "${RESULT[@]}"
+((${#KEPT[@]})) && printf '%s\n' "${KEPT[@]}"
 echo
-echo "Skipped or failed steps are retried by running this script again."
+echo "Skipped, failed and reboot-pending steps are retried by running this script again."
+[[ -d /usr/lib/modules/$(uname -r) ]] || echo "The kernel was updated during this run: reboot soon (modules of the running kernel are gone)."
+

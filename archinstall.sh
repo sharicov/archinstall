@@ -55,9 +55,6 @@ pipewire-jack|PipeWire JACK (avoids jack2)|on
 wireplumber|WirePlumber|on'
 CAT_PKGS[desktop]='hyprland|Hyprland compositor|on
 xdg-desktop-portal-hyprland|Hyprland portal|on
-bluez|Bluetooth stack (bluetoothd)|on
-bluez-utils|bluetoothctl and Bluetooth tools|on
-blueman|Bluetooth manager and tray applet|on
 fish|Fish shell|on
 kitty|Kitty terminal|on
 firefox|Firefox|on
@@ -925,7 +922,7 @@ st_services() {
 }
 
 st_final() {
-  local home=/mnt/home/$USERNAME
+  local home=/mnt/home/$USERNAME k
   mount_target
   if [[ -s /tmp/archpost.sh ]]; then
     install -m 755 /tmp/archpost.sh "$home/archpost.sh"
@@ -951,6 +948,12 @@ if status is-interactive; and set -q WAYLAND_DISPLAY; and test -e ~/.local/state
     bash ~/archpost.sh --firstrun
 end
 HOOK
+    # hand the choices over: archpost.sh enables the chosen services and pre-selects its steps from this file
+    {
+      for k in "${!SSEL[@]}"; do [[ ${SSEL[$k]} == on ]] && echo "svc=$k"; done
+      for k in "${!PSEL[@]}"; do [[ ${PSEL[$k]} == on ]] && echo "pkg=$k"; done
+      for k in "${!OSEL[@]}"; do [[ ${OSEL[$k]} == on ]] && echo "opt=$k"; done
+    } | sort > "$home/.local/state/archinstall.choices"
     $CH chown -R "$USERNAME:$USERNAME" "/home/$USERNAME/.local" "/home/$USERNAME/.config" "/home/$USERNAME/.bashrc"
   else
     echo "archpost.sh is missing (/tmp/archpost.sh). Put it there, then retry this stage."

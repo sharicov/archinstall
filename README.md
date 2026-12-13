@@ -108,16 +108,52 @@ Every entry can be toggled in the menu; the defaults live at the top of `archins
 
 Unattended by default; run `bash ~/archpost.sh --ask` to get menus back. Finished steps are remembered in `~/.local/state/archpost.done`, so re-running only does what is left. A failed step offers the same retry / shell / opencode / skip / abort menu.
 
+### Running it on an existing system
+
+The first login after the installer is a fresh system: everything runs unattended. Any other run is treated as an update of an existing system. Nothing is changed before you have seen the state:
+
+1. **Scan (read-only, no sudo, no network).** Every step reports `ok` (already there), `missing`, `partial` (something is off) or `CONFLICT`, with the reason.
+2. **You choose what runs.** A checklist starts with `ok` steps off and the rest on. Selecting an `ok` step updates it (AUR packages are reinstalled, checkouts pulled, models pulled again). Steps whose package you did not choose in the installer start off.
+3. **Each conflict gets its own question**, for example:
+   - `plugins`: the repo `caelestia-shell` is installed; the plugins build replaces it, or you keep the repo shell.
+   - `flightdeck`: another variant (`-bin`, `-git`) is installed; replace it or keep it.
+   - `caelestia`: `~/.config/hypr` is your own config; back it up and link Caelestia, or keep yours.
+   - `hype`: the checkout has local changes or is not a git clone; move it to a backup and reinstall, or keep it.
+   - `gpu`: another vendor's Ollama backend is installed.
+   - `mousepad` and `signed`: another app is the current default for text or PDF files. "Keep" still installs the package but leaves the association alone.
+   - `hypr-user.lua` already exists: it is kept unless you say replace (replacing drops the lines other steps added).
+4. **Steps that cannot work are switched off with a reason** instead of failing: Ollama steps without Ollama, `keybinds` or `plugins` without the Caelestia config.
+5. **Services** are only touched when the installer's choices file exists. Without it nothing is enabled on its own: you get a list of installed-but-not-running services with nothing pre-selected.
+
+Everything skipped is listed in the summary as `KEEP` with its reason.
+
+| Flag | Effect |
+|------|--------|
+| `--existing` / `--fresh` | Force a mode (default: `--firstrun` or the pending marker means fresh) |
+| `--yes` | Ask nothing: install what is missing, skip `ok` steps, skip conflicts (except the file associations, which stay as they are) |
+| `--update` | Also select the steps that are already `ok` |
+| `--ask` | The old menus (fresh mode) |
+
+### How the two scripts share your choices
+
+`archinstall.sh` writes what you selected (packages, services, options) to `~/.local/state/archinstall.choices` in the new home. `archpost.sh` reads it, so nothing is asked twice and nothing is installed that you switched off:
+
+- **Services:** `services` enables and starts exactly the services you chose in the installer, including ones whose package only arrives in phase 2 (ollama). Networking and the login manager are left alone. Without the file (older install) it shows its own service menu.
+- **Step defaults:** `caelestia`, `plugins` and `keybinds` are off if you did not choose `caelestia-cli`; `containers` is off without `docker`; `playwright` without `python-playwright`; `mcconfig` without `mc`. Without the file the defaults follow what is installed. Any step can still be switched on in the menu.
+- **Packages chosen in only one place:** the installer menus hold what can be installed before the first boot. Everything phase 2 installs (Bluetooth, Mousepad, Signed, Hype, ...) is chosen only in phase 2, as a step.
+- **Caelestia plugins:** `caelestia install` brings back the repo `caelestia-shell`, which replaces the plugins build. So `plugins` runs again whenever `caelestia` runs or the plugins build is missing, whatever the done-list says. It checks the end state and sets the dynamic colour scheme (it retries and fails if the scheme is not `dynamic`).
+- **Reboot pending:** a step that cannot work before a reboot (Tailscale after a kernel update: no `tun` module for the running kernel) ends as `REBOOT`, not as a failure. Reboot and run `archpost.sh` again: it continues with that step.
+
 | Step | What it does |
 |------|--------------|
 | `gpu` | Detects NVIDIA / AMD / Intel and installs drivers plus the matching Ollama backend (legacy NVIDIA 580xx for older cards) |
-| `services` | Enables and starts sshd, fstrim, paccache, grub-btrfsd, docker, libvirtd, ollama |
+| `services` | Enables and starts the services you chose in `archinstall.sh` (sshd, fstrim, paccache, grub-btrfsd, docker, libvirtd, ollama, ...) |
 | `ollamagpu` | Gives the `ollama` service GPU access and prints diagnostics |
 | `snapper` | Snapshot config for `/` plus snap-pac |
 | `caelestia` | `caelestia-cli`, your Hyprland user config, `caelestia install` |
 | `plugins` | Replaces `caelestia-shell` with `caelestia-shell-plugins-git` and reloads the shell in the same session |
 | `keybinds` | Installs [sharicov/keybind-menu](https://github.com/sharicov/keybind-menu) (`lua`, `wofi`, `wtype`): searchable shortcut menu on `SUPER + ALT + K`. Runs after `plugins` because it needs Caelestia's Lua config and its loader line must stay last in `hypr-user.lua` |
-| `bluetooth` | `sudo systemctl enable --now bluetooth`, installs `blueman`, reloads the shell with `qs -c caelestia`, starts `blueman-applet` and adds it to the Hyprland autostart in `hypr-user.lua`. Runs before `keybinds` so the keybind-menu loader line stays last in that file |
+| `bluetooth` | Installs `bluez`, `bluez-utils` and `blueman` (only here, not in the installer menus), `sudo systemctl enable --now bluetooth`, reloads the shell with `qs -c caelestia`, starts `blueman-applet` and adds it to the Hyprland autostart in `hypr-user.lua`. Runs before `keybinds` so the keybind-menu loader line stays last in that file |
 | `containers` | Portainer (`https://localhost:9443`) and Open WebUI (`http://localhost:8080`) |
 | `ollama` | Pulls `qwen3.5:9b` and `qwen3-coder`, then checks GPU use |
 | `llm` | Copies `chat_web.py` and `index.html` from [sharicov/web_chat_ollama](https://github.com/sharicov/web_chat_ollama) into `~/llm` (list is `LLM_FILES` at the top of `archpost.sh`) |
@@ -127,9 +163,9 @@ Unattended by default; run `bash ~/archpost.sh --ask` to get menus back. Finishe
 | `mousepad` | `yay -S mousepad`, then `xdg-mime default org.xfce.mousepad.desktop text/plain`: text files open in Mousepad |
 | `signed` | `yay -S signed` (PDF editor from Omarchy), then pins `application/pdf` to `signed.desktop` in every mimeapps list that applies (`~/.config/mimeapps.list`, any `~/.config/<desktop>-mimeapps.list`, the legacy `~/.local/share/applications/mimeapps.list`) and lists Chromium / Chrome under `[Removed Associations]`, so they leave the PDF "Open With" list. Handler and removed apps: `PDF_HANDLER` and `PDF_REMOVE` at the top of `archpost.sh`. Check with `gio mime application/pdf` |
 | `hype` | Installs the build dependencies, clones [omacom/hype](https://github.com/omacom/hype) to `~/.local/share/hype` (must stay, the launcher rebuilds from it), runs `bin/build` and `bin/install-dev` ("Hype (Development)" launcher entry), and links `~/.local/bin/hype`. Needs Qt 6.9 or newer. Markdown presentations, export to PDF / PowerPoint |
-| `themes100` | Clones [bjarneo/100-themes](https://github.com/bjarneo/100-themes) (`--depth 1`, about 4 GB) to `~/.local/share/100-themes` and runs `./install.sh --all` into `~/.config/omarchy/themes` for Hype's theme picker |
+| `themes100` | Clones [bjarneo/100-themes](https://github.com/bjarneo/100-themes) (`--depth 1`, about 4 GB) to `~/.local/share/100-themes` and runs `./install.sh --all` into `~/.config/omarchy/themes` for Hype's theme picker | The upstream `install.sh` exits 1 even on success when it runs from a clone, so success is judged by the installed theme folders instead
 | `playwright` | `playwright install firefox` |
-| `tailscale` | `pacman -S tailscale`, `systemctl enable --now tailscaled`, `tailscale up --operator=$USER` (prints a login URL for your browser; skipped if already logged in) |
+| `tailscale` | `pacman -S tailscale`, `systemctl enable tailscaled`, starts it and runs `tailscale up --operator=$USER` (prints a login URL for your browser; skipped if already logged in). If the kernel was updated earlier in the run, `tun` cannot load: the step ends as `REBOOT` and continues after a reboot |
 | `opencode` | Installs the opencode CLI (it is also installed at the start of the script and by the installer, so the failure menu can use it) |
 
 Change the models in the `MODELS=` line at the top of `archpost.sh`. The repositories for `keybinds` and `mcconfig` are `KEYBIND_MENU_REPO` and `MC_CONFIG_REPO` in the same block.
