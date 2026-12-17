@@ -46,6 +46,7 @@ SELF=$(readlink -f "$0")
 STATE=$HOME/.local/state/archpost.done
 mkdir -p "${STATE%/*}"; touch "$STATE"
 RUNDIR=$HOME/.local/state/archpost; mkdir -p "$RUNDIR"
+SCREEN_DIR=${XDG_RUNTIME_DIR:-/tmp}/archpost-screen    # used when the system socket dir /run/screen is not there (new screen, no reboot yet)
 PLAN_FILE=${PLAN_FILE:-$RUNDIR/phase2.plan}; P2_LOG=$RUNDIR/phase2.log; P2_STATUS=$RUNDIR/phase2.status
 if (( STATUS )); then      # bash ~/archpost.sh --status
   echo "── phase 2 status ──"; cat "$P2_STATUS" 2>/dev/null || echo "(phase 2 has not run)"
@@ -58,7 +59,15 @@ if (( ATTACH )); then      # bash ~/archpost.sh --attach: watch phase 2 live, de
     echo "Attaching to phase 2. Detach with Ctrl-A, then D: it keeps running without you."; sleep 1
     exec screen -x archpost-phase2
   fi
-  echo "Phase 2 is not running in a screen session (finished, or not started yet)."
+  if SCREENDIR=$SCREEN_DIR screen -ls 2>/dev/null | grep -q '\.archpost-phase2'; then
+    echo "Attaching to phase 2. Detach with Ctrl-A, then D: it keeps running without you."; sleep 1
+    export SCREENDIR=$SCREEN_DIR; exec screen -x archpost-phase2
+  fi
+  if [[ -d ${XDG_RUNTIME_DIR:-/tmp}/archpost.2.lock ]]; then   # running, but as a plain background process
+    echo "Phase 2 is running without a screen session: showing its log (Ctrl-C stops only this view)."
+    exec tail -n 40 -f "$P2_LOG"
+  fi
+  echo "Phase 2 is not running (finished, or not started yet)."
   cat "$P2_STATUS" 2>/dev/null; echo "Report of the last runs: bash ~/archpost.sh --report"; exit 0
 fi
 if (( REPORT )); then      # bash ~/archpost.sh --report: the detailed report of the last runs
@@ -1501,7 +1510,7 @@ step_bluetooth() {
   # reload the shell so it picks up the running service (same as: qs -c caelestia)
   if [[ -n ${WAYLAND_DISPLAY:-} ]] && command -v qs >/dev/null; then
     qs kill -c caelestia 2>/dev/null || caelestia shell -k 2>/dev/null || true
-    qs -c caelestia -d
+    qs -c caelestia -d >/dev/null 2>&1
   else
     echo "   not inside the Hyprland session: the shell is not reloaded (run: qs -c caelestia)"
   fi
@@ -1803,7 +1812,7 @@ step_plugins() {
   fi
   # load the new shell right away: stop the old one, then start the new one detached
   caelestia shell -k || true
-  caelestia shell -d
+  caelestia shell -d >/dev/null 2>&1      # its own log: qs log -c caelestia
   # dynamic colours: the choice is stored by caelestia (it survives reboots); also re-applied at every
   # Hyprland start through hypr-user.lua, so it stays enabled whatever happens to the state file
   local i ok=0
@@ -1944,10 +1953,19 @@ start_phase2() {   # 0 = started in the background, 1 = nothing to do, 2 = canno
   # preferred: a screen session, so you can watch it (bash ~/archpost.sh --attach) and detach without stopping it
   command -v screen >/dev/null || sudo pacman -S --needed --noconfirm screen &>/dev/null || true
   if command -v screen >/dev/null; then
-    "${pre[@]}" screen -dmS archpost-phase2 -h 20000 "${cmd[@]}" 2>/dev/null
-    sleep 1
-    if screen -ls 2>/dev/null | grep -q '\.archpost-phase2'; then return 0; fi
-    echo "screen could not start phase 2: starting it as a plain background process."
+    # screen keeps its sockets in /run/screen, which a freshly installed screen only gets after a reboot
+    sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/screen.conf >/dev/null 2>&1 || true
+    launch_screen() {   # launch_screen PREFIX...: true when the session is listed; the reason of a failure goes to the log
+      local err
+      err=$("$@" screen -dmS archpost-phase2 -h 20000 "${cmd[@]}" 2>&1) || { printf '   screen start failed (%s): %s\n' "$1" "$err" >> "$P2_LOG"; return 1; }
+      sleep 1; screen -ls 2>/dev/null | grep -q '\.archpost-phase2'
+    }
+    launch_screen "${pre[@]}" && return 0
+    [[ ${pre[0]} == systemd-run ]] && launch_screen nice -n 10 ionice -c3 && return 0
+    mkdir -p -m 700 "$SCREEN_DIR"; export SCREENDIR=$SCREEN_DIR     # a socket dir of our own (--attach looks there too)
+    launch_screen nice -n 10 ionice -c3 && return 0
+    unset SCREENDIR
+    echo "screen could not start phase 2: starting it as a plain background process. Reason:"; tail -n 3 "$P2_LOG" | sed 's/^/   /'
   fi
   nohup setsid "${pre[@]}" "${cmd[@]}" >/dev/null 2>&1 </dev/null &
   return 0
