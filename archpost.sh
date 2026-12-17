@@ -46,11 +46,18 @@ SELF=$(readlink -f "$0")
 STATE=$HOME/.local/state/archpost.done
 mkdir -p "${STATE%/*}"; touch "$STATE"
 RUNDIR=$HOME/.local/state/archpost; mkdir -p "$RUNDIR"
+lock_alive() {   # lock_alive DIR: true while the process that took the lock still lives; a lock left by a killed run is removed
+  local d=$1 p
+  [[ -d $d ]] || return 1
+  p=$(cat "$d/pid" 2>/dev/null || true)
+  if [[ -n $p ]] && kill -0 "$p" 2>/dev/null; then return 0; fi
+  rm -rf "$d"; return 1
+}
 SCREEN_DIR=${XDG_RUNTIME_DIR:-/tmp}/archpost-screen    # used when the system socket dir /run/screen is not there (new screen, no reboot yet)
 PLAN_FILE=${PLAN_FILE:-$RUNDIR/phase2.plan}; P2_LOG=$RUNDIR/phase2.log; P2_STATUS=$RUNDIR/phase2.status
 if (( STATUS )); then      # bash ~/archpost.sh --status
   echo "── phase 2 status ──"; cat "$P2_STATUS" 2>/dev/null || echo "(phase 2 has not run)"
-  [[ -d ${XDG_RUNTIME_DIR:-/tmp}/archpost.2.lock ]] && echo "(running now: bash ~/archpost.sh --attach to watch it)"
+  lock_alive "${XDG_RUNTIME_DIR:-/tmp}/archpost.2.lock" && echo "(running now: bash ~/archpost.sh --attach to watch it)"
   echo "── last lines of $P2_LOG ──"; tail -n 15 "$P2_LOG" 2>/dev/null; exit 0
 fi
 if (( ATTACH )); then      # bash ~/archpost.sh --attach: watch phase 2 live, detach with Ctrl-A D (it keeps running)
@@ -63,7 +70,7 @@ if (( ATTACH )); then      # bash ~/archpost.sh --attach: watch phase 2 live, de
     echo "Attaching to phase 2. Detach with Ctrl-A, then D: it keeps running without you."; sleep 1
     export SCREENDIR=$SCREEN_DIR; exec screen -x archpost-phase2
   fi
-  if [[ -d ${XDG_RUNTIME_DIR:-/tmp}/archpost.2.lock ]]; then   # running, but as a plain background process
+  if lock_alive "${XDG_RUNTIME_DIR:-/tmp}/archpost.2.lock"; then   # running, but as a plain background process
     echo "Phase 2 is running without a screen session: showing its log (Ctrl-C stops only this view)."
     exec tail -n 40 -f "$P2_LOG"
   fi
@@ -92,10 +99,12 @@ C_B=$'\e[1;36m' C_R=$'\e[1;31m' C_G=$'\e[1;32m' C_Y=$'\e[1;33m' C_0=$'\e[0m'
 # one instance at a time (the lock lives in the runtime dir, so it disappears at logout/reboot)
 LOCKN=1; [[ $PHASE == 2 ]] && LOCKN=2
 LOCK=${XDG_RUNTIME_DIR:-/tmp}/archpost.$LOCKN.lock
-if [[ $LOCKN == 1 && -d ${XDG_RUNTIME_DIR:-/tmp}/archpost.2.lock ]]; then
+if [[ $LOCKN == 1 ]] && lock_alive "${XDG_RUNTIME_DIR:-/tmp}/archpost.2.lock"; then
   echo "Phase 2 is still running in the background (bash ~/archpost.sh --status). Run this again when it has finished."; exit 0
 fi
+lock_alive "$LOCK" && { echo "archpost is already running (lock: $LOCK)."; exit 0; }
 mkdir "$LOCK" 2>/dev/null || { echo "archpost is already running (lock: $LOCK)."; exit 0; }
+echo $$ > "$LOCK/pid"
 KEEP_PENDING=0   # 1 = a reboot is needed first: keep the autostart marker (and passwordless sudo) for the next login
 HANDOFF=0        # 1 = phase 2 was started in the background: it owns the sudo rule and the marker now
 P2_DONE=0        # background phase 2 reached its end (an interrupted one is resumed at the next login)
@@ -108,7 +117,7 @@ cleanup() {
     sudo -n rm -f /etc/sudoers.d/99-installer-tmp /etc/sudoers.d/99-archpost-phase2 2>/dev/null   # temporary passwordless sudo
     rm -f "$HOME/.local/state/archpost.pending"                                                   # first-login autostart marker
   fi
-  rmdir "$LOCK" 2>/dev/null
+  rm -rf "$LOCK" 2>/dev/null
 }
 trap cleanup EXIT
 
