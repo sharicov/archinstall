@@ -170,7 +170,12 @@ log_hits() {     # log_hits err|warn FILE: the distinct lines that look like err
   fi
 }
 print_report() {
-  local id f e w res rep=$LOGDIR/report.txt out
+  local id f e w res rep=$LOGDIR/report.txt out ran=0
+  for id in "${RUN_ORDER[@]}"; do [[ -n ${STEP_RES[$id]:-} ]] && ran=1; done
+  if (( ! ran )); then
+    echo; echo "${PH_LABEL}Nothing ran: every step was already there or switched off, so there is no report."
+    return 0
+  fi
   out=$(
     echo "Detailed report · ${PH_LABEL% · }   $(date '+%F %T')"
     echo "logs: $LOGDIR"
@@ -2002,6 +2007,7 @@ elif [[ $PHASE == both ]] && (( ! ABORT )); then
   p2=1
   if (( BG )); then start_phase2; p2=$?; else p2=2; fi
   case $p2 in
+    1) echo; echo "Phase 2: nothing to install either." ;;
     0) echo
        echo "${C_G}Phase 1 is done: the desktop is ready to use.${C_0}"
        echo "Phase 2 (long downloads and builds) continues in the background. A notification tells you when it is done"
