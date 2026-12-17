@@ -108,11 +108,42 @@ Every entry can be toggled in the menu; the defaults live at the top of `archins
 
 Unattended by default; run `bash ~/archpost.sh --ask` to get menus back. Finished steps are remembered in `~/.local/state/archpost.done`, so re-running only does what is left. A failed step offers the same retry / shell / opencode / skip / abort menu.
 
+### Two phases: use the system now, the rest installs in the background
+
+`archpost.sh` runs in two phases so the new installation is usable as soon as possible:
+
+| Phase | Steps | Where |
+|-------|-------|-------|
+| **1: start working** | `gpu` (drivers), `services`, `snapper`, `caelestia`, `plugins`, `keybinds` (shortcut manager), `bluetooth`, `essentials` (Firefox, LibreOffice, notifications), `mousepad` | in front of you |
+| **2: long downloads and builds** | `tailscale`, `trex`, `signed`, `flightdeck`, `gliff`, `mcconfig`, `hype`, `playwright`, `themes100` (4 GB), `containers`, `ollamapkg` (Ollama + ROCm/CUDA backend), `ollamagpu`, `ollama` (models), `llm`, `opencode` | in the background |
+
+- All questions are asked once, before phase 1; phase 2 never asks. Your decisions are saved to `~/.local/state/archpost/phase2.plan`.
+- Phase 2 runs in a **screen** session (`archpost-phase2`, installed on demand) at low priority (nice 10, low CPU and IO weight under `systemd-run --user` when available). Watch it live with `bash ~/archpost.sh --attach` (same as `screen -x archpost-phase2`); detach with **Ctrl-A, then D**, or just close the terminal: it keeps running. Without screen it falls back to a plain detached process. Output also goes to `~/.local/state/archpost/phase2.log`; `bash ~/archpost.sh --status` shows the current step.
+- **A failed step in phase 2 waits for you inside that screen window** (retry, shell, opencode, skip, abort) and a notification says so. If nobody answers within 10 minutes (`ARCHPOST_FAIL_TIMEOUT`, in seconds) the step is skipped and the next one starts; run `archpost.sh` again later to retry it.
+- **Passwordless sudo:** a detached process cannot ask for your password, so phase 1 sets up passwordless sudo until phase 2 ends (the installer's temporary rule on a fresh install, otherwise `/etc/sudoers.d/99-archpost-phase2`, checked with `visudo`). It is removed when phase 2 finishes; if phase 2 is interrupted (reboot), it is resumed at the next login, and a safety timer deletes our own rule after 8 hours at the latest.
+- Do not run `pacman` yourself while phase 2 installs packages (database lock); wait for the notification.
+- `--phase 1` / `--phase 2` run one phase, `--no-background` runs phase 2 right after phase 1 in the same terminal (with the retry menu).
+- The Tailscale login URL arrives as a notification (critical) and in the log.
+- Qt multimedia needs one backend and two packages provide it, so pacman and yay used to ask. The script now decides once: `qt6-multimedia-ffmpeg`, unless gstreamer is already installed. yay is also fed Enter for any other provider question, so nothing waits for input.
+
+### Notifications when the script waits for you
+
+On every phase the script sends a Hyprland notification (`hyprctl notify`, which works before any notification daemon runs, plus `notify-send`) when it waits for you: a dialog or menu (after 15 seconds without an answer), the failure menu, the sudo password, the reboot question, the Tailscale login, and a prompt of `caelestia install` that it cannot answer itself. While you do not answer, it repeats every 3 minutes. Finished phases and failed background steps are announced the same way.
+
+### Logs and the detailed report
+
+Every step writes its full output to its own file, `~/.local/state/archpost/logs/<date>-phase<N>/<step>.log` (the last 24 runs are kept; `~/.local/state/archpost/latest` points to the newest). At the end of each phase, and at the end of the background phase 2 (in its log), you get a **detailed report**: one row per step with result, time, and the number of warning-like and error-like lines, then for every step with problems:
+
+- for a failed step, the last 12 lines of its log,
+- up to 6 lines that look like errors and up to 6 that look like warnings (permission denied, not found, failed, timed out, warning, ...).
+
+The report is also saved as `report.txt` in that folder. Show the last ones again any time with `bash ~/archpost.sh --report`. The phase-2 notification tells you when to look.
+
 ### Running it on an existing system
 
 The first login after the installer is a fresh system: everything runs unattended. Any other run is treated as an update of an existing system. Nothing is changed before you have seen the state:
 
-1. **Scan (read-only, no sudo, no network).** Every step reports `ok` (already there), `missing`, `partial` (something is off) or `CONFLICT`, with the reason.
+1. **Scan (read-only, no sudo).** Every step reports `ok` (already there), `missing`, `partial` (something is off), `outdated` or `CONFLICT`, with the reason. For steps installed from GitHub (`keybinds`, `mcconfig`, `gliff`, `llm`, `hype`, `themes100`) the scan asks GitHub for the newest commit (12 s timeout, skipped when offline) and marks the step `outdated` when it differs from what was installed; an installation from before this check has no recorded revision, so it shows as `outdated` once. `outdated` steps start selected and are updated.
 2. **You choose what runs.** A checklist starts with `ok` steps off and the rest on. Selecting an `ok` step updates it (AUR packages are reinstalled, checkouts pulled, models pulled again). Steps whose package you did not choose in the installer start off.
 3. **Each conflict gets its own question**, for example:
    - `plugins`: the repo `caelestia-shell` is installed; the plugins build replaces it, or you keep the repo shell.
@@ -129,6 +160,8 @@ Everything skipped is listed in the summary as `KEEP` with its reason.
 
 | Flag | Effect |
 |------|--------|
+| `--attach` | Watch the background phase 2 live (screen); detach with Ctrl-A, then D |
+| `--report` | Print the detailed report of the last runs |
 | `--existing` / `--fresh` | Force a mode (default: `--firstrun` or the pending marker means fresh) |
 | `--yes` | Ask nothing: install what is missing, skip `ok` steps, skip conflicts (except the file associations, which stay as they are) |
 | `--update` | Also select the steps that are already `ok` |
@@ -146,12 +179,14 @@ Everything skipped is listed in the summary as `KEEP` with its reason.
 
 | Step | What it does |
 |------|--------------|
-| `gpu` | Detects NVIDIA / AMD / Intel and installs drivers plus the matching Ollama backend (legacy NVIDIA 580xx for older cards) |
+| `gpu` | Phase 1. Detects NVIDIA / AMD / Intel and installs the graphics drivers (legacy NVIDIA 580xx included). The Ollama backend is its own step, `ollamapkg` |
+| `essentials` | Phase 1. Firefox, LibreOffice (`OFFICE_PKGS`, `libreoffice-fresh`), notifications; decides the Qt multimedia backend first |
+| `ollamapkg` | Phase 2. Ollama and the matching GPU backend (ROCm / CUDA, several GB), removes another vendor's backend if you agree, enables the `ollama` service if you chose it. A pin in `IgnorePkg` from an earlier run shows up as a conflict: unpin and update, or keep it |
 | `services` | Enables and starts the services you chose in `archinstall.sh` (sshd, fstrim, paccache, grub-btrfsd, docker, libvirtd, ollama, ...) |
 | `ollamagpu` | Gives the `ollama` service GPU access and prints diagnostics |
 | `snapper` | Snapshot config for `/` plus snap-pac |
 | `caelestia` | `caelestia-cli`, your Hyprland user config, `caelestia install` |
-| `plugins` | Replaces `caelestia-shell` with `caelestia-shell-plugins-git` and reloads the shell in the same session |
+| `plugins` | Replaces `caelestia-shell` with `caelestia-shell-plugins-git` and reloads the shell in the same session | A dynamic colour scheme needs a wallpaper: if none is set, a gradient is created in `~/Pictures/Wallpapers`. Outside the Hyprland session the packages are installed and the step ends as pending (shell reload and scheme are done when you run the script again).
 | `keybinds` | Installs [sharicov/keybind-menu](https://github.com/sharicov/keybind-menu) (`lua`, `wofi`, `wtype`): searchable shortcut menu on `SUPER + ALT + K`. Runs after `plugins` because it needs Caelestia's Lua config and its loader line must stay last in `hypr-user.lua` |
 | `bluetooth` | Installs `bluez`, `bluez-utils` and `blueman` (only here, not in the installer menus), `sudo systemctl enable --now bluetooth`, reloads the shell with `qs -c caelestia`, starts `blueman-applet` and adds it to the Hyprland autostart in `hypr-user.lua`. Runs before `keybinds` so the keybind-menu loader line stays last in that file |
 | `containers` | Portainer (`https://localhost:9443`) and Open WebUI (`http://localhost:8080`) |
@@ -161,9 +196,11 @@ Everything skipped is listed in the summary as `KEEP` with its reason.
 | `flightdeck` | `yay -S astra-flightdeck`: FlightDeck, a Hyprland / Caelestia configuration manager (Qt 6, builds from source, so it takes a while; set `FLIGHTDECK_PKG=astra-flightdeck-bin` at the top of `archpost.sh` for the precompiled package) |
 | `gliff` | Clones [omacom/gliff](https://github.com/omacom/gliff) and runs its `bin/install --noconfirm` (makepkg, builds with cargo): Hyprland remote desktop over SSH, `gliff user@host`. Install it on both machines (the remote one runs `gliff-server`) |
 | `mousepad` | `yay -S mousepad`, then `xdg-mime default org.xfce.mousepad.desktop text/plain`: text files open in Mousepad |
+| `lsw` | `yay -S lsw-bin`: [LSW](https://github.com/acceleration3/linux-subsystem-windows), Windows 11 in a VM with native Wayland windows (`lsw-manager`). Warns when `/dev/kvm` is not accessible for your user. Phase 2 |
 | `signed` | `yay -S signed` (PDF editor from Omarchy), then pins `application/pdf` to `signed.desktop` in every mimeapps list that applies (`~/.config/mimeapps.list`, any `~/.config/<desktop>-mimeapps.list`, the legacy `~/.local/share/applications/mimeapps.list`) and lists Chromium / Chrome under `[Removed Associations]`, so they leave the PDF "Open With" list. Handler and removed apps: `PDF_HANDLER` and `PDF_REMOVE` at the top of `archpost.sh`. Check with `gio mime application/pdf` |
 | `hype` | Installs the build dependencies, clones [omacom/hype](https://github.com/omacom/hype) to `~/.local/share/hype` (must stay, the launcher rebuilds from it), runs `bin/build` and `bin/install-dev` ("Hype (Development)" launcher entry), and links `~/.local/bin/hype`. Needs Qt 6.9 or newer. Markdown presentations, export to PDF / PowerPoint |
 | `themes100` | Clones [bjarneo/100-themes](https://github.com/bjarneo/100-themes) (`--depth 1`, about 4 GB) to `~/.local/share/100-themes` and runs `./install.sh --all` into `~/.config/omarchy/themes` for Hype's theme picker | The upstream `install.sh` exits 1 even on success when it runs from a clone, so success is judged by the installed theme folders instead
+| `trex` | [TRex](https://github.com/amebalabs/trex-linux): screen OCR and QR codes on Wayland. Installs `grim slurp wl-clipboard tesseract zbar` and the language packs of `TREX_LANGS` (`eng heb chi_sim rus deu fra`), creates a venv in `~/.local/share/trex/venv` with `pip install trex-ocr`, and links `~/.local/bin/trex` (no `activate.fish` needed). Checks `tesseract --list-langs` and `trex --help`. Use: `trex`, `trex --qr --open-urls`, `trex -l heb+eng -o stdout` |
 | `playwright` | `playwright install firefox` |
 | `tailscale` | `pacman -S tailscale`, `systemctl enable tailscaled`, starts it and runs `tailscale up --operator=$USER` (prints a login URL for your browser; skipped if already logged in). If the kernel was updated earlier in the run, `tun` cannot load: the step ends as `REBOOT` and continues after a reboot |
 | `opencode` | Installs the opencode CLI (it is also installed at the start of the script and by the installer, so the failure menu can use it) |

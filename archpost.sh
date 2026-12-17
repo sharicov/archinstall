@@ -12,6 +12,16 @@
 # First login: started automatically by the installer (--firstrun): 30 s countdown (Enter = now, c = cancel)
 # when online, otherwise the Wi-Fi menu first.
 # Resumable: finished steps are remembered in ~/.local/state/archpost.done.
+# Two phases: phase 1 = what you need to start working (drivers, Caelestia shell, shortcut manager, Bluetooth, Firefox,
+# LibreOffice); it ends with your desktop ready. Phase 2 = everything with a long download or build (Tailscale, TRex, Signed,
+# FlightDeck, gliff, Hype, themes, containers, Ollama and its models) and continues in the background while you work: log
+# ~/.local/state/archpost/phase2.log, progress with --status, a desktop notification when it is done or a step failed.
+#   --phase 1|2        run only one phase       --no-background   run phase 2 right after phase 1, in this terminal
+#   --status           show how phase 2 is doing    --attach   watch it live in its screen session (detach: Ctrl-A D)
+# Hyprland notifications (hyprctl notify and notify-send) tell you when the script waits for your input: a dialog, the
+# failure menu, the sudo password, the Tailscale login; again every 3 minutes until you answer.
+# Logs: every step writes ~/.local/state/archpost/logs/<run>/<step>.log; each phase ends with a detailed report (results,
+# times, error-like and warning-like lines, the tail of failed steps); --report shows the last ones again.
 # Existing system (every run that is not the first login): each step is probed first (read-only); you see what is
 # already there, what is missing and what is in conflict, and decide per step. Flags: --existing / --fresh force a mode,
 # --yes asks nothing (installs what is missing, skips conflicts), --update also refreshes what is already ok.
@@ -21,36 +31,171 @@
 # (caelestia-shell is replaced by caelestia-shell-plugins-git and the new shell is loaded at once).
 # ──────────────────────────────────────────────────────────────────────────────
 set -u
-AUTO=1 FIRSTRUN=0 MODE_FORCE="" YES=0 UPDATE=0
-for a in "$@"; do case $a in
+AUTO=1 FIRSTRUN=0 MODE_FORCE="" YES=0 UPDATE=0 PHASE=both BG=1 BACKGROUND=0 PLAN_FILE="" STATUS=0 REPORT=0 ATTACH=0 FAIL_WAIT=""
+while (($#)); do case $1 in
   --ask) AUTO=0 ;; --firstrun) FIRSTRUN=1 ;; --fresh) MODE_FORCE=fresh ;; --existing) MODE_FORCE=existing ;;
   --yes) YES=1 ;; --update) UPDATE=1 ;;
+  --phase) PHASE=${2:-}; shift ;; --phase=*) PHASE=${1#*=} ;;
+  --no-background) BG=0 ;; --background) BACKGROUND=1 ;; --plan) PLAN_FILE=${2:-}; shift ;; --status) STATUS=1 ;; --report) REPORT=1 ;; --attach) ATTACH=1 ;;
   -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
-esac; done
+esac; shift; done
+[[ $PHASE == 1 || $PHASE == 2 || $PHASE == both ]] || { echo "--phase takes 1 or 2."; exit 1; }
 chmod +x "$0" 2>/dev/null || true
+SELF=$(readlink -f "$0")
 [[ $EUID -ne 0 ]] || { echo "Run as your normal user, not root."; exit 1; }
 STATE=$HOME/.local/state/archpost.done
 mkdir -p "${STATE%/*}"; touch "$STATE"
+RUNDIR=$HOME/.local/state/archpost; mkdir -p "$RUNDIR"
+PLAN_FILE=${PLAN_FILE:-$RUNDIR/phase2.plan}; P2_LOG=$RUNDIR/phase2.log; P2_STATUS=$RUNDIR/phase2.status
+if (( STATUS )); then      # bash ~/archpost.sh --status
+  echo "── phase 2 status ──"; cat "$P2_STATUS" 2>/dev/null || echo "(phase 2 has not run)"
+  [[ -d ${XDG_RUNTIME_DIR:-/tmp}/archpost.2.lock ]] && echo "(running now: bash ~/archpost.sh --attach to watch it)"
+  echo "── last lines of $P2_LOG ──"; tail -n 15 "$P2_LOG" 2>/dev/null; exit 0
+fi
+if (( ATTACH )); then      # bash ~/archpost.sh --attach: watch phase 2 live, detach with Ctrl-A D (it keeps running)
+  command -v screen >/dev/null || { echo "screen is not installed: sudo pacman -S screen"; exit 1; }
+  if screen -ls 2>/dev/null | grep -q '\.archpost-phase2'; then
+    echo "Attaching to phase 2. Detach with Ctrl-A, then D: it keeps running without you."; sleep 1
+    exec screen -x archpost-phase2
+  fi
+  echo "Phase 2 is not running in a screen session (finished, or not started yet)."
+  cat "$P2_STATUS" 2>/dev/null; echo "Report of the last runs: bash ~/archpost.sh --report"; exit 0
+fi
+if (( REPORT )); then      # bash ~/archpost.sh --report: the detailed report of the last runs
+  for f in "$RUNDIR"/report-phase1.txt "$RUNDIR"/report-phase2.txt; do
+    [[ -f $f ]] && { echo "══ $f ══"; cat "$f"; echo; }
+  done
+  [[ -f $RUNDIR/report-phase1.txt || -f $RUNDIR/report-phase2.txt ]] || echo "No report yet: archpost.sh has not finished a run."
+  exit 0
+fi
+if (( BACKGROUND )); then  # phase 2 detached from your terminal
+  if [[ -t 0 ]]; then
+    # inside screen: the window is a real terminal (you can attach and answer), and everything is logged as well
+    exec > >(tee -a "$P2_LOG") 2>&1
+    FAIL_WAIT=${ARCHPOST_FAIL_TIMEOUT:-600}      # a failed step waits this long for your decision, then it is skipped
+  else
+    exec >>"$P2_LOG" 2>&1 </dev/null
+  fi
+  echo "══ phase 2 started $(date '+%F %T') ══"
+fi
 C_B=$'\e[1;36m' C_R=$'\e[1;31m' C_G=$'\e[1;32m' C_Y=$'\e[1;33m' C_0=$'\e[0m'
 
 # one instance at a time (the lock lives in the runtime dir, so it disappears at logout/reboot)
-LOCK=${XDG_RUNTIME_DIR:-/tmp}/archpost.lock
+LOCKN=1; [[ $PHASE == 2 ]] && LOCKN=2
+LOCK=${XDG_RUNTIME_DIR:-/tmp}/archpost.$LOCKN.lock
+if [[ $LOCKN == 1 && -d ${XDG_RUNTIME_DIR:-/tmp}/archpost.2.lock ]]; then
+  echo "Phase 2 is still running in the background (bash ~/archpost.sh --status). Run this again when it has finished."; exit 0
+fi
 mkdir "$LOCK" 2>/dev/null || { echo "archpost is already running (lock: $LOCK)."; exit 0; }
 KEEP_PENDING=0   # 1 = a reboot is needed first: keep the autostart marker (and passwordless sudo) for the next login
+HANDOFF=0        # 1 = phase 2 was started in the background: it owns the sudo rule and the marker now
+P2_DONE=0        # background phase 2 reached its end (an interrupted one is resumed at the next login)
 cleanup() {
-  if (( ! KEEP_PENDING )); then
-    sudo -n rm -f /etc/sudoers.d/99-installer-tmp 2>/dev/null   # temporary passwordless sudo from the installer
-    rm -f "$HOME/.local/state/archpost.pending"                 # first-login autostart marker
+  notify_done
+  local drop=1
+  (( KEEP_PENDING || HANDOFF )) && drop=0
+  (( BACKGROUND && ! P2_DONE )) && drop=0
+  if (( drop )); then
+    sudo -n rm -f /etc/sudoers.d/99-installer-tmp /etc/sudoers.d/99-archpost-phase2 2>/dev/null   # temporary passwordless sudo
+    rm -f "$HOME/.local/state/archpost.pending"                                                   # first-login autostart marker
   fi
   rmdir "$LOCK" 2>/dev/null
 }
 trap cleanup EXIT
 
-sudo -v || exit 1
+# ── notifications: Hyprland's own (hyprctl notify: works before any notification daemon runs) and notify-send ──
+hypr_sig() { printf '%s' "${HYPRLAND_INSTANCE_SIGNATURE:-$(ls -1t "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr" 2>/dev/null | head -n1)}"; }
+notify() {   # notify "title" "text" [info|critical|wait]: never fatal
+  local level=${3:-info} sig icon=1 col="rgb(7aa2f7)" ms=8000 urg=normal
+  case $level in
+    critical) icon=3; col="rgb(f7768e)"; ms=20000; urg=critical ;;
+    wait)     icon=5; col="rgb(e0af68)"; ms=20000; urg=critical ;;
+  esac
+  sig=$(hypr_sig)
+  if command -v hyprctl >/dev/null && [[ -n $sig ]]; then
+    HYPRLAND_INSTANCE_SIGNATURE=$sig hyprctl notify "$icon" "$ms" "$col" "archpost: $1: $2" &>/dev/null || true
+  fi
+  if command -v notify-send >/dev/null; then notify-send -a archpost -u "$urg" "$1" "$2" 2>/dev/null || true; fi
+  return 0
+}
+export -f hypr_sig notify      # the caelestia installer runner (python) calls it too
+NOTIFY_PID=""
+notify_done() {
+  [[ -n $NOTIFY_PID ]] || return 0
+  pkill -P "$NOTIFY_PID" 2>/dev/null; kill "$NOTIFY_PID" 2>/dev/null; wait "$NOTIFY_PID" 2>/dev/null
+  NOTIFY_PID=""; return 0
+}
+notify_waiting() {   # notify_waiting "what" [delay s]: if nobody answers within the delay, a notification says the script waits for you; again every 3 min
+  notify_done
+  local what=$1 delay=${2:-15}
+  ( sleep "$delay"; while :; do notify "Waiting for your input" "$what" wait; sleep 180; done ) &>/dev/null &
+  NOTIFY_PID=$!
+  return 0
+}
+
+if ! sudo -n true 2>/dev/null; then notify_waiting "the sudo password is asked in the terminal"; sudo -v || exit 1; notify_done; fi
 ( while true; do sudo -n true; sleep 50; kill -0 "$$" 2>/dev/null || exit; done ) &
 
 # ── network: check, recover, Wi-Fi TUI ──
 online() { getent hosts archlinux.org >/dev/null 2>&1 && curl -fsI --max-time 8 https://archlinux.org >/dev/null 2>&1; }
+
+status_set() { printf '%s  %s\n' "$(date '+%F %T')" "$*" > "$P2_STATUS"; }
+
+# ── per-step logs and the detailed report ──
+declare -A STEP_RES=() STEP_SECS=()
+LOGDIR=""; LOGPH=1
+new_logdir() {   # one folder per run and phase: <step>.log for every step, report.txt at the end
+  LOGPH=$1; LOGDIR=$RUNDIR/logs/$(date +%Y%m%d-%H%M%S)-phase$1
+  mkdir -p "$LOGDIR"; ln -sfn "$LOGDIR" "$RUNDIR/latest"
+  ls -1dt "$RUNDIR"/logs/* 2>/dev/null | tail -n +25 | xargs -r rm -rf      # keep the last 24 runs
+}
+strip_ansi() { sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g' | tr '\r' '\n'; }
+ERR_RE='(^|[^[:alpha:]])(error|fatal|failed|failure|cannot|can.t|could not|unable to|permission denied|traceback|exception|no such file|not found|segmentation|timed out|refused)([^[:alpha:]]|$)'
+WARN_RE='(^|[^[:alpha:]])(warning|warn|deprecated|skipping|skipped)([^[:alpha:]]|$)'
+NOISE_RE='is up to date -- reinstalling|(^|[^[:alpha:]])(0|no) (errors?|warnings?)|error_reporting|-- skipping'
+log_hits() {     # log_hits err|warn FILE: the distinct lines that look like errors / warnings
+  if [[ $1 == err ]]; then
+    strip_ansi < "$2" 2>/dev/null | grep -i -E "$ERR_RE" | grep -v -i -E "$NOISE_RE" | awk '!seen[$0]++' | cut -c1-170
+  else
+    strip_ansi < "$2" 2>/dev/null | grep -i -E "$WARN_RE" | grep -v -i -E "$ERR_RE|$NOISE_RE" | awk '!seen[$0]++' | cut -c1-170
+  fi
+}
+print_report() {
+  local id f e w res rep=$LOGDIR/report.txt out
+  out=$(
+    echo "Detailed report · ${PH_LABEL% · }   $(date '+%F %T')"
+    echo "logs: $LOGDIR"
+    echo
+    printf '%-12s %-8s %6s %5s %5s\n' STEP RESULT TIME WARN ERR
+    for id in "${RUN_ORDER[@]}"; do
+      [[ -n ${STEP_RES[$id]:-} ]] || continue
+      f=$LOGDIR/$id.log; e=0; w=0
+      if [[ -f $f ]]; then e=$(log_hits err "$f" | wc -l); w=$(log_hits warn "$f" | wc -l); fi
+      printf '%-12s %-8s %6s %5s %5s\n' "$id" "${STEP_RES[$id]}" \
+        "$(printf '%d:%02d' $((${STEP_SECS[$id]:-0} / 60)) $((${STEP_SECS[$id]:-0} % 60)))" "$w" "$e"
+    done
+    for id in "${RUN_ORDER[@]}"; do
+      [[ -n ${STEP_RES[$id]:-} ]] || continue
+      f=$LOGDIR/$id.log; res=${STEP_RES[$id]}
+      [[ -f $f ]] || continue
+      e=$(log_hits err "$f"); w=$(log_hits warn "$f")
+      [[ $res == FAILED || $res == PENDING || -n $e || -n $w ]] || continue
+      echo; echo "▸ $id: $res   ($f)"
+      if [[ $res == FAILED ]]; then echo "  last lines of the log:"; strip_ansi < "$f" | grep -v '^\s*$' | tail -n 12 | cut -c1-170 | sed 's/^/    /'; fi
+      if [[ -n $e ]]; then echo "  lines that look like errors:"; head -n 6 <<<"$e" | sed 's/^/    /'; fi
+      if [[ -n $w ]]; then echo "  lines that look like warnings:"; head -n 6 <<<"$w" | sed 's/^/    /'; fi
+    done
+    echo
+    echo "All logs: $LOGDIR/<step>.log     again later: bash ~/archpost.sh --report"
+  )
+  printf '%s\n' "$out" > "$rep"; cp "$rep" "$RUNDIR/report-phase$LOGPH.txt"
+  echo; echo "══════════════════════════════════════════════════════════════════════"
+  printf '%s\n' "$out" | sed "s/ FAILED /${C_R} FAILED ${C_0}/; s/ OK  /${C_G} OK  ${C_0}/"
+}
+
+# ── GitHub revisions: which commit a step installed, and is there a newer one ──
+remote_rev() { timeout 12 git ls-remote "$1" HEAD 2>/dev/null | cut -f1; }
+rev_note() { printf '%s\n' "$2" > "$RUNDIR/rev.$1"; }          # rev_note ID HASH, after a step installed from a clone
 
 net_recover() {
   echo "Network check failed, trying to recover ..."
@@ -78,7 +223,7 @@ net_recover() {
 
 wifi_tui() {  # returns 0 once the internet works
   command -v nmcli >/dev/null || { echo "NetworkManager (nmcli) is missing."; return 1; }
-  command -v dialog >/dev/null || { nmtui connect; online; return; }
+  type -P dialog >/dev/null || { nmtui connect; online; return; }
   sudo rfkill unblock wifi 2>/dev/null || true
   nmcli radio wifi on 2>/dev/null || true
   local dev sig sec ssid pw pick hidden i
@@ -125,6 +270,8 @@ wifi_tui() {  # returns 0 once the internet works
     fi
   done
 }
+# every dialog is a place where the script waits for you: a Hyprland notification says so when nobody answers in 15 s
+dialog() { notify_waiting "a question is waiting in the terminal"; command dialog "$@"; local rc=$?; notify_done; return $rc; }
 
 net_diag() {
   echo "--- network diagnostics ---"
@@ -145,7 +292,7 @@ ensure_net() {  # 0 = online (recovers or asks for Wi-Fi when needed)
     echo "${C_Y}The running kernel ($(uname -r)) was replaced by an upgrade, so its drivers cannot load any more.${C_0}"
     echo "A reboot fixes this; the post-install continues by itself after you log in."
     KEEP_PENDING=1
-    printf 'Reboot now? [y/N] '; read -rn1 k </dev/tty; echo
+    printf 'Reboot now? [y/N] '; notify_waiting "reboot needed: answer in the terminal"; read -rn1 k </dev/tty; notify_done; echo
     [[ $k == [yY] ]] && sudo reboot
     return 1
   fi
@@ -175,8 +322,13 @@ if (( FIRSTRUN )); then
     ensure_net || { echo "No network. Connect (nmtui / iwctl), then run  bash ~/archpost.sh"; exit 0; }
   fi
 fi
-ensure_net || { echo "No internet connection: cannot continue. Connect, then run  bash ~/archpost.sh"; exit 1; }
-command -v dialog >/dev/null || sudo pacman -S --needed --noconfirm dialog >/dev/null
+net_ok() {   # a background run cannot ask for Wi-Fi: it waits for the network instead
+  local i
+  if (( BACKGROUND )); then for i in $(seq 1 20); do online && return 0; sleep 15; done; return 1; fi
+  ensure_net
+}
+net_ok || { echo "No internet connection: cannot continue. Connect, then run  bash ~/archpost.sh"; exit 1; }
+type -P dialog >/dev/null || sudo pacman -S --needed --noconfirm dialog >/dev/null
 command -v lua    >/dev/null || sudo pacman -S --needed --noconfirm lua    >/dev/null
 
 # opencode first, so the "o" entry of the failure menu works from the very first step
@@ -188,17 +340,22 @@ if ! command -v opencode >/dev/null; then
   if command -v opencode >/dev/null; then echo "opencode is ready."; else echo "warning: opencode could not be installed (no AI help)."; fi
 fi
 command -v yay >/dev/null || { echo "yay not found (install it first)."; exit 1; }
+# yay asks for a provider number even with --noconfirm: feed it Enter (the default) so no build ever waits for input
+yay() { command yay "$@" < <(yes ''); }
 
 # ══════════════════════════ EDIT YOUR DEFAULTS HERE ══════════════════════════
 # ollama/ollama-rocm 0.40.17-1 on Arch were mismatched (ROCm backend needs libggml-base.so.1) -> CPU fallback.
 # If the backend is broken, this version is installed from the Arch archive and pinned in IgnorePkg.
 OLLAMA_PIN="0.40.14-1"
+LLM_REPO=https://github.com/sharicov/web_chat_ollama
 LLM_FILES=(chat_web.py index.html)   # files of sharicov/web_chat_ollama copied to ~/llm (add more names here)
 KEYBIND_MENU_REPO=https://github.com/sharicov/keybind-menu   # searchable Hyprland shortcut menu (runs its install.sh)
 HYPE_REPO=https://github.com/omacom/hype.git      # Markdown presentations (PDF / PowerPoint export); built in place, the checkout must stay
 HYPE_DIR=$HOME/.local/share/hype
 THEMES_REPO=https://github.com/bjarneo/100-themes  # 100 Omarchy themes x 5 variants for Hype; the clone is about 4 GB (backgrounds)
 THEMES_DIR=$HOME/.local/share/100-themes
+OFFICE_PKGS="libreoffice-fresh"   # office suite installed in phase 1 (libreoffice-still for the stable branch)
+TREX_LANGS="eng heb chi_sim rus deu fra"   # Tesseract language packs for TRex (tesseract-data-<lang>); use e.g. -l heb+eng
 PDF_HANDLER=signed.desktop   # default PDF app (jsignpdf.desktop would be JSignPdf)
 PDF_REMOVE='chromium.desktop;google-chrome.desktop;google-chrome-stable.desktop;google-chrome-beta.desktop;google-chrome-unstable.desktop;org.chromium.Chromium.desktop'   # browsers dropped from the PDF "Open With" list
 GLIFF_REPO=https://github.com/omacom/gliff.git   # Hyprland remote desktop over SSH (built with makepkg via its bin/install)
@@ -223,7 +380,9 @@ MODELS="qwen3.5:9b qwen3-coder"   # space-separated tags from ollama.com/library
 # unattended yay: no diff/clean/edit prompts, build deps removed automatically
 YAY_OPTS=(--noconfirm --answerclean None --answerdiff None --answeredit None --answerupgrade None --removemake)
 
-STEP_LIST='gpu|Graphics drivers + Ollama backend (NVIDIA / Radeon / Intel / auto)|on
+STEP_LIST='gpu|Graphics drivers (NVIDIA / Radeon / Intel / auto)|on
+essentials|Essentials: Firefox, LibreOffice, notifications (phase 1)|on
+ollamapkg|Ollama + GPU backend, large download (phase 2, background)|on
 services|Start and enable services|on
 ollamagpu|Ollama GPU access + diagnostics (for the chosen GPU)|on
 snapper|Configure snapper for / (+ snap-pac, timers)|on
@@ -239,8 +398,10 @@ flightdeck|FlightDeck: Hyprland / Caelestia configuration manager (AUR)|on
 gliff|gliff: Hyprland remote desktop over SSH (built from source)|on
 mousepad|Mousepad text editor, default for text files|on
 signed|Signed: PDF editor from Omarchy (default for PDF files)|on
+lsw|LSW: Windows 11 in a VM with native Wayland windows (AUR lsw-bin)|on
 hype|Hype: Markdown presentations, export to PDF / PowerPoint (built from source)|on
 themes100|100 Omarchy themes for Hype (about 4 GB download, plus the installed copies)|on
+trex|TRex: screen OCR in 6 languages + QR codes (Python venv)|on
 tailscale|Tailscale: install, enable tailscaled, log in (opens a login URL)|on
 opencode|Install opencode (AI CLI for fixing the OS)|on
 plugins|Caelestia shell plugins (right after caelestia install, same session)|on'
@@ -291,7 +452,12 @@ for k in "${!STEP[@]}"; do done_before "$k" && STEP[$k]=off; done
 # installer) the answer comes from what is actually installed.
 CHOICES=$HOME/.local/state/archinstall.choices
 chose() { [[ -f $CHOICES ]] && grep -qx "$1=$2" "$CHOICES"; }       # chose pkg docker, chose svc ollama
-wants_pkg() { if [[ -f $CHOICES ]]; then chose pkg "$1"; else pacman -Q "$1" &>/dev/null; fi; }
+# exact package name. "pacman -Q name" also succeeds for a package that merely PROVIDES the name (caelestia-shell-plugins-git
+# provides caelestia-shell), which made the plugins step try to remove a caelestia-shell that is not installed.
+# (grep without -q: it must read everything, or pipefail turns pacman's SIGPIPE into "not installed")
+inst() { pacman -Qq 2>/dev/null | grep -Fx -- "$1" >/dev/null; }
+is_vm() { systemd-detect-virt --quiet 2>/dev/null; }
+wants_pkg() { if [[ -f $CHOICES ]]; then chose pkg "$1"; else inst "$1"; fi; }
 # step defaults follow those choices (any step can still be switched on in the menu)
 declare -A NOWANT=()            # steps whose package you did not choose in archinstall (also used by the existing-system menu)
 nowant() { local i; for i in "$@"; do STEP[$i]=off; NOWANT[$i]=1; done; }
@@ -302,7 +468,7 @@ wants_pkg mc                || nowant mcconfig
 # "caelestia install" pulls the repo caelestia-shell, which replaces the plugins build: the plugins step must run
 # again whenever the shell is not the plugins build, whatever the done-list says
 if wants_pkg caelestia-cli; then
-  if [[ ${STEP[caelestia]} == on ]] || ! pacman -Q caelestia-shell-plugins-git &>/dev/null; then STEP[plugins]=on; fi
+  if [[ ${STEP[caelestia]} == on ]] || ! inst caelestia-shell-plugins-git; then STEP[plugins]=on; fi
 fi
 
 dlg() { dialog "$@" 2>&1 >/dev/tty; }
@@ -380,16 +546,24 @@ auto_gpu() {  # unattended GPU choice
 }
 
 
-# step order and titles (used by the existing-system scan and by the runner)
-ORDER=(gpu services ollamagpu snapper caelestia plugins bluetooth keybinds containers ollama llm mcconfig flightdeck gliff mousepad signed hype themes100 playwright tailscale opencode)
+# Two phases. Phase 1 is what you need to start working (drivers, desktop shell, shortcut manager, browser, office);
+# phase 2 is everything with a long download or compilation and runs in the background while you use the system.
+ORDER1=(gpu services snapper caelestia plugins keybinds bluetooth essentials mousepad)
+ORDER2=(tailscale trex signed lsw flightdeck gliff mcconfig hype playwright themes100 containers ollamapkg ollamagpu ollama llm opencode)
+ORDER=("${ORDER1[@]}" "${ORDER2[@]}")
+phase_of() { local i; for i in "${ORDER2[@]}"; do [[ $i == "$1" ]] && { echo 2; return; }; done; echo 1; }
 declare -A TITLE=(
-  [gpu]="Graphics drivers + Ollama backend"      [services]="Starting and enabling services"
+  [gpu]="Graphics drivers"                       [essentials]="Essentials (Firefox, LibreOffice)"  [ollamapkg]="Ollama + GPU backend"
+  [services]="Starting and enabling services"
   [ollamagpu]="Ollama GPU access + diagnostics"  [snapper]="Btrfs snapshots (snapper + snap-pac)"
   [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"
   [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
   [llm]="web_chat_ollama scripts -> ~/llm"
-  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"  [mousepad]="Mousepad (text editor)"  [signed]="Signed (PDF editor)"  [hype]="Hype (presentations)"  [themes100]="100 Omarchy themes"
+  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"  [mousepad]="Mousepad (text editor)"  [signed]="Signed (PDF editor)"  [hype]="Hype (presentations)"  [themes100]="100 Omarchy themes"  [trex]="TRex (OCR and QR)"  [lsw]="LSW (Windows in a VM)"
   [opencode]="opencode AI CLI"                   [plugins]="Caelestia shell plugins")
+
+SEL_ORDER=("${ORDER[@]}")                                  # steps that get a decision now
+[[ $PHASE == 2 ]] && SEL_ORDER=("${ORDER2[@]}")            # phase 2 on its own decides about its own steps only
 
 # ───────────────── existing system: scan, conflicts, per-step decisions ─────────────────
 # A first login after archinstall.sh (--firstrun, or the pending marker) is a FRESH system: everything runs unattended
@@ -402,7 +576,7 @@ EXISTING=1
 { (( FIRSTRUN )) || [[ -f $PENDING ]]; } && EXISTING=0
 [[ $MODE_FORCE == fresh ]] && EXISTING=0
 [[ $MODE_FORCE == existing ]] && EXISTING=1
-{ [[ -t 0 && -t 1 ]] && command -v dialog >/dev/null; } || YES=1     # no terminal: never ask
+{ [[ -t 0 && -t 1 ]] && type -P dialog >/dev/null; } || YES=1     # no terminal: never ask
 
 declare -A PST=() PINFO=() PCONF=() ACTION=() RES=()
 declare -a KEPT=()
@@ -410,7 +584,6 @@ SOFTKEEP=" mousepad signed "      # "keep" for these still runs the step: it ins
 YNEED=(--needed)                  # AUR installs: --needed normally, nothing (= reinstall) for an update
 
 st()   { PST[$1]=$2; PINFO[$1]=$3; }                       # st ID missing|ok|partial|conflict "text"
-inst() { pacman -Q "$1" &>/dev/null; }
 mime_default() {                  # current [Default Applications] entry of a MIME type (first desktop file)
   awk -v k="$1" '/^\[/{s=$0} s=="[Default Applications]" && index($0,k"=")==1 {sub(/^[^=]*=/,""); sub(/;.*/,""); print; exit}' \
     "${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list" 2>/dev/null
@@ -421,31 +594,56 @@ svc_units() {                     # units the services step enables: chosen in a
   else for u in "${!SVC[@]}"; do [[ ${SVC[$u]} == on ]] && echo "$u"; done; fi
 }
 
-probe_gpu() {
-  local det c k d s; local -a miss=() wrong=()
-  det=$(detect_gpu)
-  case $det in amd) c=radeon ;; nvidia) c=nvidia ;; intel) c=intel ;; *) st gpu ok "no NVIDIA/AMD/Intel GPU detected: nothing to do"; return ;; esac
+gpu_class() {   # gpu_class: vendor class of this machine (radeon | nvidia | nvidia_legacy | intel); fails without a GPU
+  local det c; det=$(detect_gpu)
+  case $det in amd) c=radeon ;; nvidia) c=nvidia ;; intel) c=intel ;; *) return 1 ;; esac
   [[ $c == nvidia ]] && nvidia_is_legacy && c=nvidia_legacy
+  echo "$c"
+}
+
+probe_gpu() {   # graphics drivers only; the Ollama backend is probe_ollamapkg
+  local c k d sel; local -a miss=()
+  c=$(gpu_class) || { st gpu ok "no NVIDIA/AMD/Intel GPU detected: nothing to do"; return; }
   local -n D="GPU_$c"
-  while IFS='|' read -r k d s; do
-    if [[ -n $k && $s == on ]]; then inst "$k" || miss+=("$k"); fi
+  while IFS='|' read -r k d sel; do
+    if [[ -n $k && $sel == on && ! $k =~ ^(ollama|rocm) ]]; then inst "$k" || miss+=("$k"); fi
+  done <<<"$D"
+  if ((${#miss[@]})); then st gpu partial "missing: ${miss[*]}"; else st gpu ok "$c graphics drivers installed"; fi
+}
+
+probe_ollamapkg() {
+  local c k d sel; local -a miss=() wrong=()
+  c=$(gpu_class) || { st ollamapkg ok "no GPU detected: nothing to do"; return; }
+  local -n D="GPU_$c"
+  while IFS='|' read -r k d sel; do
+    if [[ -n $k && $sel == on && $k =~ ^(ollama|rocm) ]]; then inst "$k" || miss+=("$k"); fi
   done <<<"$D"
   case ${c%%_*} in
     radeon) inst ollama-cuda && wrong+=(ollama-cuda) ;;
     nvidia) inst ollama-rocm && wrong+=(ollama-rocm) ;;
     intel)  inst ollama-cuda && wrong+=(ollama-cuda); inst ollama-rocm && wrong+=(ollama-rocm) ;;
   esac
-  if ((${#wrong[@]})); then
-    st gpu conflict "$c GPU, but ${wrong[*]} (another vendor's Ollama backend) is installed"
-    PCONF[gpu]=$'replace|Remove '"${wrong[*]}"$' and install the right drivers\nkeep|Keep what is installed, skip this step'
-  elif ((${#miss[@]})); then st gpu partial "missing: ${miss[*]}"
-  else st gpu ok "$c drivers and Ollama backend installed"; fi
+  if grep -qE '^IgnorePkg.*ollama' /etc/pacman.conf 2>/dev/null; then
+    st ollamapkg conflict "ollama is pinned in IgnorePkg ($(pacman -Q ollama 2>/dev/null)): an earlier run pinned it, it gets no updates"
+    PCONF[ollamapkg]=$'unpin|Remove the pin and update ollama and ollama-rocm to the current version\nkeep|Keep the pin'
+  elif ((${#wrong[@]})); then
+    st ollamapkg conflict "$c GPU, but ${wrong[*]} (another vendor's Ollama backend) is installed"
+    PCONF[ollamapkg]=$'replace|Remove '"${wrong[*]}"$' and install the right backend\nkeep|Keep what is installed, skip this step'
+  elif ((${#miss[@]})); then st ollamapkg partial "missing: ${miss[*]}"
+  else st ollamapkg ok "Ollama and the $c backend are installed"; fi
+}
+
+probe_essentials() {
+  local p; local -a miss=()
+  for p in firefox $OFFICE_PKGS libnotify; do inst "$p" || miss+=("$p"); done
+  if ((${#miss[@]})); then st essentials missing "not installed: ${miss[*]}"; else st essentials ok "Firefox and $OFFICE_PKGS installed"; fi
 }
 
 probe_services() {
   local u; local -a down=() absent=()
   for u in $(svc_units); do
     systemctl cat "$u" &>/dev/null || { absent+=("$u"); continue; }
+    [[ $u == qemu-guest-agent* ]] && ! is_vm && continue          # only meaningful inside a virtual machine
     if ! { systemctl is-active --quiet "$u" && systemctl is-enabled --quiet "$u"; }; then down+=("$u"); fi
   done
   if ((${#down[@]})); then st services partial "not enabled or not running: ${down[*]}"
@@ -454,7 +652,7 @@ probe_services() {
 }
 
 probe_ollamagpu() {
-  id ollama &>/dev/null || { st ollamagpu missing "no ollama user (the graphics step installs Ollama)"; return; }
+  id ollama &>/dev/null || { st ollamagpu missing "no ollama user (the Ollama step installs it)"; return; }
   local g; g=$(id -nG ollama 2>/dev/null)
   if [[ -f /etc/systemd/system/ollama.service.d/gpu.conf && " $g " == *" render "* && " $g " == *" video "* ]]; then
     st ollamagpu ok "service drop-in and render/video groups are set"
@@ -479,11 +677,14 @@ probe_caelestia() {
 }
 
 probe_plugins() {
-  local p=0 s=0; inst caelestia-shell-plugins-git && p=1; inst caelestia-shell && s=1
+  local p=0 s=0 sch=""; inst caelestia-shell-plugins-git && p=1; inst caelestia-shell && s=1
   if ((s)); then
     st plugins conflict "the repo caelestia-shell is installed; the plugins build replaces it"
     PCONF[plugins]=$'replace|Remove caelestia-shell, install caelestia-shell-plugins-git, reload the shell\nkeep|Keep the repo shell (no plugins), skip this step'
-  elif ((p)); then st plugins ok "plugins build installed, repo shell absent"
+  elif ((p)); then
+    command -v caelestia >/dev/null && sch=$(caelestia scheme get -n 2>/dev/null)
+    if [[ -n $sch && $sch != dynamic ]]; then st plugins partial "plugins build installed, colour scheme is '$sch' (not dynamic)"
+    else st plugins ok "plugins build installed, repo shell absent"; fi
   else st plugins missing "no Caelestia shell installed"; fi
 }
 
@@ -503,6 +704,7 @@ probe_keybinds() {
   if [[ -x $HOME/.local/bin/keybind-menu ]] && grep -qs 'keybind-menu' "$f"; then st keybinds ok "installed, loader line in hypr-user.lua"
   elif [[ -x $HOME/.local/bin/keybind-menu ]]; then st keybinds partial "installed, loader line missing in hypr-user.lua"
   else st keybinds missing "not installed"; fi
+  mark_outdated keybinds "$KEYBIND_MENU_REPO"
 }
 
 probe_containers() {
@@ -529,12 +731,14 @@ probe_llm() {
   if ((${#miss[@]} == ${#LLM_FILES[@]})); then st llm missing "~/llm has none of the files"
   elif ((${#miss[@]})); then st llm partial "missing in ~/llm: ${miss[*]}"
   else st llm ok "~/llm has ${LLM_FILES[*]}"; fi
+  mark_outdated llm "$LLM_REPO"
 }
 
 probe_mcconfig() {
   if [[ -f $HOME/.config/mc/mc.ext.ini && -x $HOME/bin/umu-run-wrapper ]]; then st mcconfig ok "mc config and umu wrapper present"
   elif [[ -e $HOME/.config/mc || -e $HOME/bin/umu-run-wrapper ]]; then st mcconfig partial "mc_config only partly applied"
   else st mcconfig missing "not applied"; fi
+  mark_outdated mcconfig "$MC_CONFIG_REPO"
 }
 
 probe_flightdeck() {
@@ -548,7 +752,13 @@ probe_flightdeck() {
   fi
 }
 
-probe_gliff() { if inst gliff; then st gliff ok "gliff installed"; else st gliff missing "not installed"; fi; }
+probe_gliff() { if inst gliff; then st gliff ok "gliff installed"; mark_outdated gliff "$GLIFF_REPO"; else st gliff missing "not installed"; fi; }
+
+probe_lsw() {
+  inst lsw-bin || { st lsw missing "lsw-bin is not installed"; return; }
+  if [[ -r /dev/kvm && -w /dev/kvm ]]; then st lsw ok "lsw-bin installed, /dev/kvm accessible"
+  else st lsw partial "lsw-bin installed, /dev/kvm is not accessible for your user"; fi
+}
 
 probe_mousepad() {
   inst mousepad || { st mousepad missing "mousepad is not installed"; return; }
@@ -580,15 +790,24 @@ probe_hype() {
   if [[ -n ${msg:-} ]]; then
     st hype conflict "$msg"
     PCONF[hype]=$'replace|Move it to <dir>.bak.<time> and install fresh\nkeep|Keep it as it is, skip this step'
-  elif [[ -x $HYPE_DIR/build/hype && -L $HOME/.local/bin/hype ]]; then st hype ok "built, linked in ~/.local/bin"
+  elif [[ -x $HYPE_DIR/build/hype && -L $HOME/.local/bin/hype ]]; then st hype ok "built, linked in ~/.local/bin"; mark_outdated_dir hype "$HYPE_DIR" "$HYPE_REPO"
   else st hype partial "checkout exists, not built or not linked"; fi
 }
 
 probe_themes100() {
   local n; n=$(find "$HOME/.config/omarchy/themes" -maxdepth 2 -name .100-themes 2>/dev/null | wc -l)
-  if ((n >= 100)); then st themes100 ok "$n themes installed"
+  if ((n >= 100)); then st themes100 ok "$n themes installed"; mark_outdated_dir themes100 "$THEMES_DIR" "$THEMES_REPO"
   elif ((n > 0)); then st themes100 partial "only $n themes installed"
   else st themes100 missing "not installed"; fi
+}
+
+probe_trex() {
+  local l; local -a miss=()
+  if [[ ! -x $HOME/.local/share/trex/venv/bin/trex ]]; then st trex missing "not installed"; return; fi
+  for l in $TREX_LANGS; do inst "tesseract-data-$l" || miss+=("$l"); done
+  if [[ ! -e $HOME/.local/bin/trex ]]; then st trex partial "installed in the venv, ~/.local/bin/trex link missing"
+  elif ((${#miss[@]})); then st trex partial "language packs missing: ${miss[*]}"
+  else st trex ok "installed (venv), languages: $TREX_LANGS"; fi
 }
 
 probe_playwright() {
@@ -610,17 +829,32 @@ probe_opencode() {
 
 scan_state() {
   local id
-  for id in "${ORDER[@]}"; do
+  for id in "${SEL_ORDER[@]}"; do
     if declare -F "probe_$id" >/dev/null; then "probe_$id"; else st "$id" missing "(no check for this step)"; fi
   done
 }
 
-state_tag() { case $1 in ok) echo "ok     " ;; missing) echo "missing" ;; partial) echo "partial" ;; conflict) echo "CONFLICT" ;; esac; }
+state_tag() { case $1 in ok) echo "ok     " ;; missing) echo "missing" ;; partial) echo "partial" ;; outdated) echo "outdated" ;; conflict) echo "CONFLICT" ;; esac; }
+
+mark_outdated() {          # mark_outdated ID REPO: an ok step becomes "outdated" when GitHub has a newer commit
+  [[ ${PST[$1]} == ok ]] || return 0
+  local want have; want=$(remote_rev "$2"); [[ -n $want ]] || return 0      # offline: cannot tell
+  have=$(cat "$RUNDIR/rev.$1" 2>/dev/null || true)
+  [[ $have == "$want" ]] && return 0
+  if [[ -z $have ]]; then st "$1" outdated "${PINFO[$1]}; installed revision unknown, update to be sure"
+  else st "$1" outdated "newer version on GitHub (${have:0:7} -> ${want:0:7})"; fi
+}
+mark_outdated_dir() {      # mark_outdated_dir ID DIR REPO: the same for a persistent checkout (hype, themes)
+  [[ ${PST[$1]} == ok ]] || return 0
+  local want have; want=$(remote_rev "$3"); [[ -n $want ]] || return 0
+  have=$(git -C "$2" rev-parse HEAD 2>/dev/null || true)
+  [[ $have == "$want" ]] || st "$1" outdated "newer version on GitHub (${have:0:7} -> ${want:0:7})"
+}
 
 show_scan() {
   local id c
   echo; echo "════════ Existing system: what is already there ════════"
-  for id in "${ORDER[@]}"; do
+  for id in "${SEL_ORDER[@]}"; do
     case ${PST[$id]} in ok) c=$C_G ;; conflict) c=$C_R ;; *) c=$C_Y ;; esac
     printf '%s%-9s%s %-11s %s\n' "$c" "$(state_tag "${PST[$id]}")" "$C_0" "$id" "${PINFO[$id]}"
   done
@@ -642,7 +876,7 @@ existing_flow() {
   local id s def out k lbl; local -a args=()
   scan_state; show_scan
   # defaults: a step you did not choose at install stays off; otherwise the state decides (ok = off, the rest = on)
-  for id in "${ORDER[@]}"; do
+  for id in "${SEL_ORDER[@]}"; do
     s=${PST[$id]}; def=on
     [[ $s == ok ]] && def=off
     (( UPDATE )) && [[ $s == ok ]] && def=on
@@ -650,17 +884,17 @@ existing_flow() {
     STEP[$id]=$def
   done
   if (( ! YES )); then
-    for id in "${ORDER[@]}"; do
-      lbl=$(printf '%s  %s' "$(state_tag "${PST[$id]}")" "${PINFO[$id]}")
+    for id in "${SEL_ORDER[@]}"; do
+      lbl=$(printf 'p%s %s  %s' "$(phase_of "$id")" "$(state_tag "${PST[$id]}")" "${PINFO[$id]}")
       args+=("$id" "${lbl:0:64}" "${STEP[$id]}")
     done
     out=$(dlg --separate-output --title "Existing system: what should run?" --cancel-label "Quit" \
         --checklist "ok = already there (select = update/reinstall)   missing/partial = install   CONFLICT = you decide next" \
         24 80 15 "${args[@]}") || exit 0
-    for id in "${ORDER[@]}"; do STEP[$id]=off; done
+    for id in "${SEL_ORDER[@]}"; do STEP[$id]=off; done
     while read -r k; do [[ -n $k ]] && STEP[$k]=on; done <<<"$out"
   fi
-  for id in "${ORDER[@]}"; do
+  for id in "${SEL_ORDER[@]}"; do
     s=${PST[$id]}
     if [[ ${STEP[$id]} != on ]]; then
       [[ $s == ok ]] && KEPT+=("KEEP  $id (already there: ${PINFO[$id]})")
@@ -668,7 +902,7 @@ existing_flow() {
       continue
     fi
     case $s in
-      ok) ACTION[$id]=update ;;
+      ok|outdated) ACTION[$id]=update ;;
       conflict)
         if (( YES )); then
           RES[$id]=keep
@@ -681,9 +915,9 @@ existing_flow() {
   done
   # steps that cannot work without another step's result are switched off with a note instead of failing
   dep_off() { STEP[$1]=off; KEPT+=("KEEP  $1 ($2)"); }
-  if ! command -v ollama >/dev/null && [[ ${STEP[gpu]} != on ]]; then
-    [[ ${STEP[ollamagpu]} == on ]] && dep_off ollamagpu "Ollama is not installed and the graphics step is not running"
-    [[ ${STEP[ollama]} == on ]]    && dep_off ollama    "Ollama is not installed and the graphics step is not running"
+  if ! command -v ollama >/dev/null && [[ ${STEP[ollamapkg]} != on ]]; then
+    [[ ${STEP[ollamagpu]} == on ]] && dep_off ollamagpu "Ollama is not installed and the Ollama step is not running"
+    [[ ${STEP[ollama]} == on ]]    && dep_off ollama    "Ollama is not installed and the Ollama step is not running"
   fi
   if [[ ${STEP[keybinds]} == on && ${STEP[caelestia]} != on && ! -f $HOME/.config/hypr/hyprland/keybinds.lua ]]; then
     dep_off keybinds "needs the Caelestia config and the caelestia step is off"
@@ -723,19 +957,27 @@ existing_flow() {
 }
 
 WRITE_HYPR=0
+# Phase 2 (background) never asks: it loads the decisions phase 1 saved. Run on its own (no plan) it asks like phase 1.
+save_plan() {
+  declare -p STEP ACTION RES GSEL SVC MODELS GPU_VENDOR GPU_LEGACY WRITE_HYPR 2>/dev/null > "$PLAN_FILE" || true
+}
+load_plan() { source "$PLAN_FILE"; }
+USE_PLAN=0
+if [[ $PHASE == 2 && -f $PLAN_FILE ]]; then load_plan; USE_PLAN=1; echo "Phase 2: using the decisions saved by phase 1."; fi
+if (( ! USE_PLAN )); then
 if (( EXISTING )); then
   existing_flow
   echo "Existing system mode: $( (( YES )) && echo 'no questions (--yes)' || echo 'you decide per step')."
 fi
 if (( AUTO )); then
   (( EXISTING )) || echo "Unattended mode (run with --ask for menus)."
-  if [[ ${STEP[gpu]} == on ]] && ! auto_gpu; then
-    echo "No NVIDIA/AMD/Intel GPU detected (virtual GPU?): graphics step skipped."; STEP[gpu]=off
+  if [[ ${STEP[gpu]} == on || ${STEP[ollamapkg]} == on ]] && ! auto_gpu; then
+    echo "No NVIDIA/AMD/Intel GPU detected (virtual GPU?): graphics and Ollama package steps skipped."; STEP[gpu]=off; STEP[ollamapkg]=off
   fi
   (( EXISTING )) || { [[ ${STEP[caelestia]} == on ]] && WRITE_HYPR=1; }
 else
-  (( EXISTING )) || pick "Post-install steps (defaults follow your archinstall choices; done steps are off)" "$STEP_LIST" STEP || exit 0
-  if [[ ${STEP[gpu]} == on ]]; then choose_gpu || STEP[gpu]=off; fi
+  (( EXISTING )) || pick "Post-install steps: phase 1 (desktop essentials) runs first, phase 2 (long downloads/builds) in the background" "$STEP_LIST" STEP || exit 0
+  if [[ ${STEP[gpu]} == on || ${STEP[ollamapkg]} == on ]]; then choose_gpu || { STEP[gpu]=off; STEP[ollamapkg]=off; }; fi
   # with the choices file the services come from archinstall (no second menu)
   if [[ ${STEP[services]} == on && ! -f $CHOICES ]]; then pick "Services to enable and start now" "$SVC_LIST" SVC || exit 0; fi
   if [[ ${STEP[caelestia]} == on ]] && (( ! EXISTING )); then
@@ -746,20 +988,36 @@ else
   fi
 fi
 clear
+[[ $PHASE == 2 ]] || save_plan        # phase 2 (started by phase 1 or later by hand) reads this
+fi                                     # (! USE_PLAN)
 
 # ─────────────────────────────── steps ────────────────────────────────────────
-ollama_backend_ok() {
-  local f
-  for f in /usr/lib/ollama/rocm_*/libggml-hip.so; do
-    [[ -e $f ]] || return 1
-    ldd "$f" 2>&1 | grep -q 'not found' && return 1
+ollama_backend_missing() {   # prints the libraries the ROCm backend cannot resolve (nothing = fine)
+  # libggml-base.so lives in /usr/lib/ollama, which is NOT on the default library path: Ollama's runner starts with
+  # LD_LIBRARY_PATH=/usr/lib/ollama:<backend dir>. A plain ldd always reports it missing, so check the same way.
+  local f d out; local -a bk=(/usr/lib/ollama/rocm_*/libggml-hip.so)
+  [[ -e ${bk[0]} ]] || { echo "libggml-hip.so (the ROCm backend files are missing)"; return; }
+  for f in "${bk[@]}"; do
+    d=${f%/*}
+    out=$(LD_LIBRARY_PATH=/usr/lib/ollama:$d ldd "$f" 2>&1 | awk '/not found/ {print $1}' | sort -u | tr '\n' ' ')
+    [[ -z $out ]] || echo "$out"
   done
-  return 0
 }
+ollama_backend_ok() { [[ -z $(ollama_backend_missing) ]]; }
 
+ollama_unpin() {   # remove ollama / ollama-rocm from IgnorePkg (a pin an earlier run set) and return to the repo versions
+  sudo sed -i -E '/^IgnorePkg/ { s/(^|[[:space:]=])ollama-rocm([[:space:]]|$)/\1\2/g; s/(^|[[:space:]=])ollama([[:space:]]|$)/\1\2/g; s/[[:space:]]{2,}/ /g }' /etc/pacman.conf
+  sudo sed -i -E '/^IgnorePkg[[:space:]]*=[[:space:]]*$/d' /etc/pacman.conf
+}
 ollama_backend_fix() {
-  if ollama_backend_ok; then echo "ollama-rocm backend loads fine ($(pacman -Q ollama-rocm))."; return 0; fi
-  echo "ollama-rocm backend cannot load (missing libggml-base)."
+  local miss; miss=$(ollama_backend_missing)
+  if [[ -z $miss ]]; then echo "ollama-rocm backend loads fine ($(pacman -Q ollama-rocm 2>/dev/null))."; return 0; fi
+  echo "ollama-rocm: the dynamic linker cannot resolve: $miss"
+  # only the known packaging bug (ROCm backend built for a libggml-base soname the ollama package does not ship) is
+  # worth an older version; anything else is left alone, the discovery log below tells what really happens
+  if ! grep -q 'libggml-base' <<<"$miss"; then
+    echo "   not the known libggml-base problem: the packages stay as they are (see the discovery log below)."; return 0
+  fi
   local A=https://archive.archlinux.org/packages/o
   echo "Installing $OLLAMA_PIN from the Arch archive and pinning it..."
   sudo pacman -U --noconfirm "$A/ollama/ollama-$OLLAMA_PIN-x86_64.pkg.tar.zst" "$A/ollama-rocm/ollama-rocm-$OLLAMA_PIN-x86_64.pkg.tar.zst"
@@ -767,7 +1025,14 @@ ollama_backend_fix() {
     if grep -q '^IgnorePkg' /etc/pacman.conf; then sudo sed -i -E '/^IgnorePkg/ s/$/ ollama ollama-rocm/' /etc/pacman.conf
     else sudo sed -i '/^\[options\]/a IgnorePkg = ollama ollama-rocm' /etc/pacman.conf; fi
   fi
-  ollama_backend_ok || { echo "Backend still broken after pinning."; return 1; }
+  if ! ollama_backend_ok; then
+    # the older build does not help either: do not leave the system downgraded and pinned
+    echo "Still broken after pinning ($(ollama_backend_missing)): going back to the current packages and removing the pin."
+    ollama_unpin
+    sudo pacman -S --noconfirm ollama ollama-rocm || true
+    echo "   warning: ROCm backend check still failing; the Ollama discovery log below decides whether the GPU is used."
+    return 0
+  fi
   echo "Pinned. Remove 'ollama ollama-rocm' from IgnorePkg once Arch ships a fixed build."
 }
 
@@ -777,7 +1042,7 @@ avoid_subnet_conflicts() {
   # the route and the machine loses its network (DNS "unresolvable", mirrors unreachable).
   local used n new="" f=/etc/libvirt/qemu/networks/default.xml
   used=$(ip -4 route show | grep -v -E 'virbr|docker0|br-' || true)
-  if [[ -f $f ]] && grep -q '192\.168\.122\.' "$f" && grep -q '^192\.168\.122\.' <<<"$used"; then
+  if sudo test -f "$f" && sudo grep -q '192\.168\.122\.' "$f" && grep -q '^192\.168\.122\.' <<<"$used"; then
     for n in 150 151 152 153 154 155; do
       grep -q "^192\.168\.$n\." <<<"$used" || { new=192.168.$n; break; }
     done
@@ -797,8 +1062,17 @@ avoid_subnet_conflicts() {
   fi
 }
 
+svc_run() {   # svc_run enable|start UNIT: never waits for ever (a hanging unit used to need Ctrl-C), logs why it failed
+  local rc=0
+  if [[ $1 == enable ]]; then sudo timeout 120 systemctl enable --now "$2" || rc=$?
+  else sudo timeout 120 systemctl start "$2" || rc=$?; fi
+  (( rc == 0 )) && return 0
+  if (( rc == 124 )); then echo "   warning: $2 did not finish starting within 120 s"; else echo "   warning: could not $1 $2 (exit $rc)"; fi
+  echo "   journal of $2:"; sudo journalctl -u "$2" -n 12 --no-pager 2>&1 | sed 's/^/     /' || true
+}
+
 step_services() {
-  local u f; local -a units=()
+  local u f st; local -a units=()
   avoid_subnet_conflicts
   if [[ -f $CHOICES ]]; then
     # the services chosen in archinstall (units that did not exist yet at install time, like ollama, are done here);
@@ -810,49 +1084,110 @@ step_services() {
   for u in "${units[@]}"; do
     if ! systemctl cat "$u" &>/dev/null; then echo "   skip $u (not installed)"; continue; fi
     f=$(systemctl show -p FragmentPath --value "$u" 2>/dev/null || true)
-    if [[ -n $f ]] && ! grep -q '^\[Install\]' "$f"; then
+    st=$(systemctl is-enabled "$u" 2>/dev/null || true)        # "static" = no [WantedBy=]: enable cannot work
+    if [[ $st == static ]] || { [[ -n $f ]] && ! grep -q '^\[Install\]' "$f"; }; then
       # no [Install] section: "systemctl enable" cannot work. Such units are started on demand
       # (udev, socket, D-Bus), so only start them when what they need is present.
       echo "   $u has no [Install] section: not enabling it"
       case $u in
         qemu-guest-agent|qemu-guest-agent.service)
-          if [[ -e /dev/virtio-ports/org.qemu.guest_agent.0 ]]; then
-            sudo systemctl start "$u" || echo "   warning: could not start $u"
+          if ! is_vm; then
+            echo "   $u: this is a physical machine, nothing to start."
+          elif [[ -e /dev/virtio-ports/org.qemu.guest_agent.0 ]]; then
+            svc_run start "$u"
           else
-            echo "   no guest-agent channel in this machine (org.qemu.guest_agent.0 missing), so it cannot start."
+            echo "   $u: this VM has no guest-agent channel yet (org.qemu.guest_agent.0 missing), so it stays stopped."
             echo "   In the VM settings add the QEMU guest agent channel, then reboot: udev starts it by itself."
           fi ;;
-        *) sudo systemctl start "$u" || echo "   warning: could not start $u" ;;
+        *) svc_run start "$u" ;;
       esac
       continue
     fi
-    sudo systemctl enable --now "$u" || echo "   warning: could not enable/start $u"
+    svc_run enable "$u"
   done
 }
 
 step_gpu() {
-  local -a pk=(); local k old
-  for k in "${!GSEL[@]}"; do [[ ${GSEL[$k]} == on ]] && pk+=("$k"); done
+  # graphics drivers only; the Ollama backend (ROCm / CUDA, several GB) is the ollamapkg step of phase 2
+  local -a pk=(); local k
+  for k in "${!GSEL[@]}"; do [[ ${GSEL[$k]} == on && ! $k =~ ^(ollama|rocm) ]] && pk+=("$k"); done
   ((${#pk[@]})) || { echo "No GPU packages selected."; return 0; }
-  if [[ ${RES[gpu]:-} == replace ]]; then   # you chose to drop another vendor's Ollama backend
-    case $GPU_VENDOR in
+  yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" "${pk[@]}"
+  if [[ ${GPU_VENDOR:-} == nvidia ]]; then
+    printf 'options nvidia_drm modeset=1 fbdev=1\n' | sudo tee /etc/modprobe.d/nvidia.conf >/dev/null
+    echo "NVIDIA: reboot before using the driver (the Hyprland session needs it loaded)."
+  fi
+  echo "GPU family: ${GPU_VENDOR:-?}"
+}
+
+step_ollamapkg() {
+  # Ollama and its GPU backend: a large download, so it runs in phase 2 (background)
+  local -a pk=(); local k old
+  for k in "${!GSEL[@]}"; do [[ ${GSEL[$k]} == on && $k =~ ^(ollama|rocm) ]] && pk+=("$k"); done
+  ((${#pk[@]})) || { echo "No Ollama packages for this machine."; return 0; }
+  if [[ ${RES[ollamapkg]:-} == replace ]]; then   # you chose to drop another vendor's Ollama backend
+    case ${GPU_VENDOR:-} in
       radeon) old=$(pacman -Qq | grep -x 'ollama-cuda' || true) ;;
       nvidia) old=$(pacman -Qq | grep -x 'ollama-rocm' || true) ;;
       *)      old=$(pacman -Qq | grep -E -x 'ollama-(cuda|rocm)' || true) ;;
     esac
     [[ -z $old ]] || sudo pacman -Rdd --noconfirm $old
   fi
-  if [[ $GPU_LEGACY == 1 ]]; then
+  if [[ ${GPU_LEGACY:-0} == 1 ]]; then
     # prebuilt CUDA 12 Ollama conflicts with the repo packages: remove those first (models in /var/lib/ollama stay)
     old=$(pacman -Qq | grep -E '^ollama(-cuda|-rocm|-vulkan)?$' || true)
     [[ -z $old ]] || sudo pacman -Rdd --noconfirm $old
   fi
+  if [[ ${RES[ollamapkg]:-} == unpin ]]; then ollama_unpin; echo "ollama / ollama-rocm are no longer pinned."; YNEED=(); fi
   yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" "${pk[@]}"
-  if [[ $GPU_VENDOR == nvidia ]]; then
-    printf 'options nvidia_drm modeset=1 fbdev=1\n' | sudo tee /etc/modprobe.d/nvidia.conf >/dev/null
-    echo "NVIDIA: reboot before using the driver (the Hyprland session needs it loaded)."
+  # the service: the installer could not enable it, the package was not there yet
+  local want=0
+  if [[ -f $CHOICES ]]; then chose svc ollama && want=1; else [[ ${SVC[ollama]:-off} == on ]] && want=1; fi
+  if (( want )); then sudo systemctl enable --now ollama || echo "   warning: could not enable/start ollama"; fi
+  return 0
+}
+
+ensure_qt_backend() {
+  # Qt multimedia needs one backend and two packages provide it: pacman / yay would ask which. Decide once: ffmpeg
+  # (Qt's default and what Hype uses), unless gstreamer is already installed.
+  if inst qt6-multimedia-ffmpeg || inst qt6-multimedia-gstreamer; then return 0; fi
+  sudo pacman -S --needed --noconfirm qt6-multimedia-ffmpeg
+}
+
+step_essentials() {
+  # what a desktop needs on day one: web browser, office suite, desktop notifications
+  local p
+  ensure_qt_backend
+  sudo pacman -S --needed --noconfirm firefox $OFFICE_PKGS libnotify xdg-utils
+  for p in firefox $OFFICE_PKGS; do inst "$p" || { echo "$p was not installed."; exit 1; }; done
+}
+
+ensure_wallpaper() {
+  # "caelestia scheme set -n dynamic" builds the colours from the wallpaper and fails without one (a fresh system has none)
+  local cur d=${CAELESTIA_WALLPAPERS_DIR:-$HOME/Pictures/Wallpapers} f
+  cur=$(caelestia wallpaper 2>/dev/null | head -n1)
+  [[ -f $cur ]] && return 0
+  mkdir -p "$d"
+  f=$(find "$d" -type f \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' \) 2>/dev/null | head -n1)
+  if [[ -z $f ]]; then
+    f=$d/archpost-default.png
+    python3 - "$f" <<'WPPY'
+import struct, sys, zlib
+w, h = 1920, 1080
+top, bot = (26, 27, 46), (72, 52, 120)
+rows = b''
+for y in range(h):
+    t = y / (h - 1)
+    rows += b'\x00' + bytes(int(top[i] + (bot[i] - top[i]) * t) for i in range(3)) * w
+def chunk(tag, data):
+    return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
+png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
+       + chunk(b'IDAT', zlib.compress(rows, 6)) + chunk(b'IEND', b''))
+open(sys.argv[1], 'wb').write(png)
+WPPY
+    echo "   no wallpaper found: created $f (a gradient; change it any time: caelestia wallpaper -f FILE)"
   fi
-  echo "GPU family: $GPU_VENDOR"
+  caelestia wallpaper -f "$f"
 }
 
 step_ollamagpu() {
@@ -918,7 +1253,7 @@ step_snapper() {
 caelestia_install_auto() {
   local PY
   PY=$(cat <<'PYEOF'
-import fcntl, os, pty, re, select, sys, termios, tty
+import fcntl, os, pty, re, select, subprocess, sys, termios, time, tty
 args = sys.argv[1:]
 rules = [(re.compile(args[i], re.I), args[i + 1]) for i in range(0, len(args), 2)]
 ansi = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07')
@@ -936,9 +1271,19 @@ if tty_in:
     tty.setcbreak(0)          # your keystrokes go straight to the installer
 buf = ""
 watch_stdin = tty_in
+idle = 0
+last_note = 0.0
 try:
     while True:
-        r, _, _ = select.select([fd] + ([0] if watch_stdin else []), [], [])
+        r, _, _ = select.select([fd] + ([0] if watch_stdin else []), [], [], 5)
+        if not r:
+            # nothing for a while and the output ends like a question: tell the desktop that the installer waits for you
+            idle += 5
+            if idle >= 20 and re.search(r'[?:\]]\s*$', buf) and time.time() - last_note > 180:
+                last_note = time.time()
+                subprocess.run(["bash", "-c", "notify 'Waiting for your input' 'caelestia install is waiting for an answer in the terminal' wait"], check=False)
+            continue
+        idle = 0
         if fd in r:
             try:
                 data = os.read(fd, 4096)
@@ -1102,7 +1447,8 @@ step_llm() {
   local tmp d=$HOME/llm f n=0 miss=0
   command -v git >/dev/null || sudo pacman -S --needed --noconfirm git
   tmp=$(mktemp -d)
-  git clone --depth 1 https://github.com/sharicov/web_chat_ollama "$tmp/repo"
+  git clone --depth 1 "$LLM_REPO" "$tmp/repo"
+  rev_note llm "$(git -C "$tmp/repo" rev-parse HEAD)"
   mkdir -p "$d"
   for f in "${LLM_FILES[@]}"; do
     if [[ ! -f $tmp/repo/$f ]]; then echo "   MISSING in the repository: $f"; miss=$((miss + 1)); continue; fi
@@ -1139,6 +1485,7 @@ step_keybinds() {
   ( cd "$tmp/repo" && bash install.sh </dev/null )
   [[ -x $HOME/.local/bin/keybind-menu ]] || { echo "keybind-menu was not installed."; exit 1; }
   grep -q 'keybind-menu' "$HOME/.config/caelestia/hypr-user.lua" || { echo "Loader line missing in hypr-user.lua."; exit 1; }
+  rev_note keybinds "$(git -C "$tmp/repo" rev-parse HEAD)"
   echo "keybind-menu installed: press SUPER + ALT + K, or run: keybind-menu"
 }
 
@@ -1189,6 +1536,7 @@ step_mcconfig() {
   bash "$tmp/repo/mc_config.sh"
   [[ -x $HOME/bin/umu-run-wrapper ]] || { echo "mc_config did not create ~/bin/umu-run-wrapper."; exit 1; }
   command -v mc >/dev/null || { echo "mc is not installed."; exit 1; }
+  rev_note mcconfig "$(git -C "$tmp/repo" rev-parse HEAD)"
 }
 
 step_flightdeck() {
@@ -1213,6 +1561,7 @@ step_gliff() {
   git clone --depth 1 "$GLIFF_REPO" "$tmp/gliff"
   "$tmp/gliff/bin/install" --noconfirm
   command -v gliff >/dev/null || { echo "gliff was not installed."; exit 1; }
+  rev_note gliff "$(git -C "$tmp/gliff" rev-parse HEAD)"
   echo "gliff installed: gliff user@host   (--output DP-1 mirrors one screen, --headless gives a private one)"
 }
 
@@ -1361,10 +1710,57 @@ step_tailscale() {
     echo "Tailscale is already logged in: $(tailscale ip -4 | head -n1)"
   else
     echo "Open the login URL printed below in your browser ..."
-    timeout 600 sudo tailscale up --operator="${USER:-$(id -un)}"   # --operator: later "tailscale ..." needs no sudo
+    if (( BACKGROUND )); then
+      # no terminal: the login URL goes to a desktop notification and the log
+      local out pid url=""; out=$(mktemp)
+      ( timeout 900 sudo tailscale up --operator="${USER:-$(id -un)}" >"$out" 2>&1 ) & pid=$!
+      for i in $(seq 1 45); do
+        url=$(grep -o 'https://login\.tailscale\.com/[^[:space:]]*' "$out" | head -n1 || true)
+        [[ -n $url ]] && break
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 2
+      done
+      if [[ -n $url ]]; then echo "Tailscale login: $url"; notify "Tailscale: log in" "$url" critical; fi
+      wait "$pid" || true; rm -f "$out"
+    else
+      notify_waiting "Tailscale login: open the URL printed in the terminal" 5
+      timeout 600 sudo tailscale up --operator="${USER:-$(id -un)}"   # --operator: later "tailscale ..." needs no sudo
+      notify_done
+    fi
   fi
   tailscale ip -4 &>/dev/null || { echo "Tailscale is not logged in."; exit 1; }
   echo "Tailscale up: $(tailscale ip -4 | head -n1)"
+}
+
+step_lsw() {
+  # LSW (acceleration3/linux-subsystem-windows): Windows 11 in a VM, its apps as native Wayland windows. lsw-bin is the
+  # prebuilt AUR package; it brings its own QEMU. The VMs run in your libvirt session: no system libvirtd needed.
+  yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" lsw-bin
+  command -v lsw-manager >/dev/null || { echo "lsw-manager was not installed."; exit 1; }
+  if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+    echo "   warning: /dev/kvm is not accessible for your user. LSW needs KVM: virtualization on in the BIOS, and access to /dev/kvm (group kvm)."
+  fi
+  echo "LSW installed: start LSW Manager from the application menu, or run: lsw-manager"
+}
+
+step_trex() {
+  # TRex (amebalabs/trex-linux) on Wayland: grim + slurp select and capture, wl-clipboard copies, tesseract reads the
+  # text, zbar the QR codes. A venv instead of "pip install" on the system (Arch: externally-managed-environment),
+  # and a ~/.local/bin/trex link so the command works without activating it (fish: no activate.fish needed).
+  local d=$HOME/.local/share/trex l have; local -a pk=(grim slurp wl-clipboard tesseract zbar python)
+  for l in $TREX_LANGS; do pk+=("tesseract-data-$l"); done
+  sudo pacman -S --needed --noconfirm "${pk[@]}"
+  # a venv whose python vanished (Arch moved to a newer Python) is rebuilt
+  [[ -d $d/venv ]] && ! "$d/venv/bin/python" -c 'import sys' &>/dev/null && rm -rf "$d/venv"
+  [[ -d $d/venv ]] || python -m venv "$d/venv"
+  "$d/venv/bin/pip" install --upgrade trex-ocr
+  mkdir -p "$HOME/.local/bin"
+  ln -sf "$d/venv/bin/trex" "$HOME/.local/bin/trex"
+  command -v fish >/dev/null && fish -c "fish_add_path $HOME/.local/bin" || true
+  have=$(tesseract --list-langs 2>/dev/null)
+  for l in $TREX_LANGS; do grep -qx "$l" <<<"$have" || { echo "Tesseract language '$l' is missing."; exit 1; }; done
+  "$d/venv/bin/trex" --help >/dev/null || { echo "trex does not start."; exit 1; }
+  echo "TRex installed: trex (select, OCR, clipboard), trex --qr --open-urls, trex -l heb+eng -o stdout"
 }
 
 step_playwright() { playwright install firefox; }
@@ -1381,20 +1777,29 @@ step_opencode() {
 
 step_plugins() {
   # Runs in the same session right after "caelestia install" (no logout needed).
-  [[ -n ${WAYLAND_DISPLAY:-} ]] || { echo "Run this from a terminal inside the Hyprland session."; exit 1; }
   command -v caelestia >/dev/null || { echo "caelestia is not installed: run the caelestia step first."; exit 1; }
   sudo snapper -c root create -d "before caelestia plugins" 2>/dev/null || true
-  # caelestia-shell-plugins-git conflicts with caelestia-shell. A --noconfirm build would answer the
-  # "remove caelestia-shell?" prompt with No, so remove it first (-Rdd: ignore dependents such as the meta package).
-  if pacman -Q caelestia-shell-debug &>/dev/null; then sudo pacman -Rdd --noconfirm caelestia-shell-debug; fi
-  if pacman -Q caelestia-shell &>/dev/null; then sudo pacman -Rdd --noconfirm caelestia-shell; fi
-  yay -S "${YAY_OPTS[@]}" caelestia-shell-plugins-git
-  # the end state must be: plugins build installed, repo shell gone (a later install can pull the repo shell back)
-  pacman -Q caelestia-shell-plugins-git &>/dev/null || { echo "caelestia-shell-plugins-git is not installed."; exit 1; }
-  if pacman -Q caelestia-shell &>/dev/null; then
-    echo "caelestia-shell came back next to the plugins build: removing it and installing the plugins again"
-    sudo pacman -Rdd --noconfirm caelestia-shell
+  if inst caelestia-shell-plugins-git && ! inst caelestia-shell && [[ ${ACTION[plugins]:-install} != update ]]; then
+    echo "caelestia-shell-plugins-git is already installed and the repo shell is absent: nothing to install."
+  else
+    # caelestia-shell-plugins-git conflicts with caelestia-shell. A --noconfirm build would answer the
+    # "remove caelestia-shell?" prompt with No, so remove it first (-Rdd: ignore dependents such as the meta package).
+    if inst caelestia-shell-debug; then sudo pacman -Rdd --noconfirm caelestia-shell-debug; fi
+    if inst caelestia-shell; then sudo pacman -Rdd --noconfirm caelestia-shell; fi
     yay -S "${YAY_OPTS[@]}" caelestia-shell-plugins-git
+    # the end state must be: plugins build installed, repo shell gone (a later install can pull the repo shell back)
+    inst caelestia-shell-plugins-git || { echo "caelestia-shell-plugins-git is not installed."; exit 1; }
+    if inst caelestia-shell; then
+      echo "caelestia-shell came back next to the plugins build: removing it and installing the plugins again"
+      sudo pacman -Rdd --noconfirm caelestia-shell
+      yay -S "${YAY_OPTS[@]}" caelestia-shell-plugins-git
+    fi
+  fi
+  # the shell can only be (re)started inside the Hyprland session
+  if [[ -z ${WAYLAND_DISPLAY:-} ]]; then
+    echo "Not inside the Hyprland session: the plugins build is installed, the shell was not reloaded."
+    echo "Log in to Hyprland and run archpost.sh again: it continues here (shell reload and colour scheme)."
+    exit 75
   fi
   # load the new shell right away: stop the old one, then start the new one detached
   caelestia shell -k || true
@@ -1402,14 +1807,15 @@ step_plugins() {
   # dynamic colours: the choice is stored by caelestia (it survives reboots); also re-applied at every
   # Hyprland start through hypr-user.lua, so it stays enabled whatever happens to the state file
   local i ok=0
+  ensure_wallpaper || echo "   warning: could not set a wallpaper"
   for i in 1 2 3 4 5 6; do
     sleep 5
     caelestia scheme set -n dynamic &>/dev/null || true
     if [[ $(caelestia scheme get -n 2>/dev/null) == dynamic ]]; then ok=1; break; fi
     echo "   scheme is not 'dynamic' yet (attempt $i/6) ..."
   done
-  ((ok)) || { echo "Could not set the dynamic scheme. Run: caelestia scheme set -n dynamic"; exit 1; }
-  echo "dynamic colour scheme is set"
+  if ((ok)); then echo "dynamic colour scheme is set"
+  else echo "warning: the dynamic scheme is not set yet (it needs the shell and a wallpaper). It is re-applied at every Hyprland start; by hand: caelestia scheme set -n dynamic"; fi
   local f=$HOME/.config/caelestia/hypr-user.lua
   if [[ -f $f ]] && ! grep -q 'scheme set -n dynamic' "$f"; then
     cat >> "$f" <<'EOF'
@@ -1439,47 +1845,153 @@ fix_opencode() {
 }
 
 fail_menu() {  # 0 retry, 1 skip, 2 abort
-  local c
+  local c rc
   printf '\n%s!!! STEP FAILED: %s%s\n' "$C_R" "$CUR" "$C_0"
+  notify_waiting "Step failed: $CUR. Decide in the terminal${FAIL_WAIT:+ (no answer in $(( FAIL_WAIT >= 60 ? FAIL_WAIT / 60 : FAIL_WAIT )) $( (( FAIL_WAIT >= 60 )) && echo min || echo s) = skip)}${BACKGROUND:+; bash ~/archpost.sh --attach}" "$((BACKGROUND ? 0 : 5))"
   while true; do
     printf '\n  [r] retry   [s] shell   [o] opencode (AI help)   [k] skip step   [a] abort\n  choose (Enter = retry): '
-    read -r -n1 c </dev/tty || c=a; echo
+    if [[ -n $FAIL_WAIT ]]; then
+      read -r -n1 -t "$FAIL_WAIT" c </dev/tty; rc=$?
+      if (( rc > 128 )); then echo " (no answer: skipping this step)"; notify_done; return 1; fi
+      (( rc )) && c=a
+    else
+      read -r -n1 c </dev/tty || c=a
+    fi
+    echo
     case ${c:-r} in
-      r|R) return 0 ;; s|S) fix_shell ;; o|O) fix_opencode ;; k|K) return 1 ;; a|A) return 2 ;;
+      r|R) notify_done; return 0 ;; s|S) fix_shell ;; o|O) fix_opencode ;; k|K) notify_done; return 1 ;; a|A) notify_done; return 2 ;;
     esac
   done
 }
 
 declare -a RESULT=()
-total=0; for id in "${ORDER[@]}"; do [[ ${STEP[$id]} == on ]] && total=$((total + 1)); done
-n=0 ABORT=0 CUR=""
-for id in "${ORDER[@]}"; do
-  [[ ${STEP[$id]} == on ]] || continue
-  n=$((n + 1)); CUR=${TITLE[$id]}
-  while true; do
-    printf '\n%s══════════════════════════════════════════════════════════════════════\n' "$C_B"
-    printf '  STEP %d/%d: %s\n' "$n" "$total" "$CUR"
-    printf '══════════════════════════════════════════════════════════════════════%s\n' "$C_0"
-    YNEED=(--needed); [[ ${ACTION[$id]:-install} == update ]] && YNEED=()
-    if ensure_net; then ( set -eEuo pipefail; "step_$id" ); rc=$?; else rc=1; echo "No internet connection."; fi
-    if ((rc == 0)); then echo "$id" >> "$STATE"; RESULT+=("OK    $id"); printf '%s✔ done: %s%s\n' "$C_G" "$CUR" "$C_0"; break; fi
-    if ((rc == 75)); then
-      RESULT+=("REBOOT $id (reboot, then run archpost.sh again)"); printf '%s↻ %s: needs a reboot first%s\n' "$C_Y" "$CUR" "$C_0"; break
-    fi
-    fail_menu; act=$?
-    case $act in
-      0) echo "Retrying: $CUR" ;;
-      1) RESULT+=("SKIP  $id"); break ;;
-      *) RESULT+=("FAIL  $id"); ABORT=1; break ;;
-    esac
+n=0 ABORT=0 CUR="" PH_LABEL=""
+
+run_steps() {
+  local id total=0 rc act t0
+  n=0
+  for id in "${RUN_ORDER[@]}"; do [[ ${STEP[$id]} == on ]] && total=$((total + 1)); done
+  for id in "${RUN_ORDER[@]}"; do
+    [[ ${STEP[$id]} == on ]] || continue
+    n=$((n + 1)); CUR=${TITLE[$id]}
+    (( BACKGROUND )) && status_set "running: $id ($n/$total)"
+    while true; do
+      printf '\n%s══════════════════════════════════════════════════════════════════════\n' "$C_B"
+      printf '  %sSTEP %d/%d: %s\n' "$PH_LABEL" "$n" "$total" "$CUR"
+      printf '══════════════════════════════════════════════════════════════════════%s\n' "$C_0"
+      YNEED=(--needed); [[ ${ACTION[$id]:-install} == update ]] && YNEED=()
+      t0=$SECONDS
+      if net_ok; then
+        ( set -eEuo pipefail; "step_$id" ) 2>&1 | tee -a "$LOGDIR/$id.log"; rc=${PIPESTATUS[0]}
+      else rc=1; echo "No internet connection." | tee -a "$LOGDIR/$id.log"; fi
+      STEP_SECS[$id]=$(( ${STEP_SECS[$id]:-0} + SECONDS - t0 ))
+      if ((rc == 0)); then echo "$id" >> "$STATE"; RESULT+=("OK    $id"); STEP_RES[$id]=OK; printf '%s✔ done: %s%s\n' "$C_G" "$CUR" "$C_0"; break; fi
+      if ((rc == 75)); then
+        STEP_RES[$id]=PENDING
+        RESULT+=("PENDING $id (reboot or Hyprland session needed, then run archpost.sh again)")
+        printf '%s↻ %s: pending (reboot or Hyprland session needed first)%s\n' "$C_Y" "$CUR" "$C_0"; break
+      fi
+      if (( BACKGROUND )) && [[ ! -t 0 ]]; then
+        # no terminal, so no menu: note it, tell you, go on with the next step
+        STEP_RES[$id]=FAILED; RESULT+=("FAIL  $id (see $P2_LOG)"); printf '%s✘ failed: %s%s\n' "$C_R" "$CUR" "$C_0"
+        notify "archpost: $CUR failed" "Details: $P2_LOG   Retry later: bash ~/archpost.sh" critical
+        break
+      fi
+      fail_menu; act=$?
+      case $act in
+        0) echo "Retrying: $CUR" ;;
+        1) STEP_RES[$id]=SKIPPED; RESULT+=("SKIP  $id"); break ;;
+        *) STEP_RES[$id]=FAILED; RESULT+=("FAIL  $id"); ABORT=1; break ;;
+      esac
+    done
+    ((ABORT)) && break
   done
-  ((ABORT)) && break
-done
+}
 
-echo; echo "════════ Summary ════════"
-printf '%s\n' "${RESULT[@]}"
-((${#KEPT[@]})) && printf '%s\n' "${KEPT[@]}"
-echo
-echo "Skipped, failed and reboot-pending steps are retried by running this script again."
-[[ -d /usr/lib/modules/$(uname -r) ]] || echo "The kernel was updated during this run: reboot soon (modules of the running kernel are gone)."
+print_summary() {
+  echo; echo "════════ ${PH_LABEL}Summary ════════"
+  printf '%s\n' "${RESULT[@]}"
+  if (( ! BACKGROUND )) && [[ ${PH_LABEL} != "Phase 2 · " ]]; then ((${#KEPT[@]})) && printf '%s\n' "${KEPT[@]}"; fi
+  echo
+  echo "Skipped, failed and pending steps are retried by running this script again."
+  [[ -d /usr/lib/modules/$(uname -r) ]] || echo "The kernel was updated during this run: reboot soon (modules of the running kernel are gone)."
+}
 
+start_phase2() {   # 0 = started in the background, 1 = nothing to do, 2 = cannot run in the background
+  local id n2=0 me=${USER:-$(id -un)}
+  local -a cmd=(bash "$SELF" --phase 2 --background --plan "$PLAN_FILE") pre=(nice -n 10 ionice -c3)
+  for id in "${ORDER2[@]}"; do [[ ${STEP[$id]} == on ]] && n2=$((n2 + 1)); done
+  (( n2 )) || return 1
+  # a detached process has no terminal and cannot ask for the sudo password: passwordless sudo until phase 2 is done
+  # (the installer's temporary rule when it exists, otherwise our own; both are removed when phase 2 ends)
+  if ! sudo -n test -f /etc/sudoers.d/99-installer-tmp 2>/dev/null; then
+    if printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$me" | sudo tee /etc/sudoers.d/99-archpost-phase2 >/dev/null \
+       && sudo chmod 440 /etc/sudoers.d/99-archpost-phase2 \
+       && sudo visudo -cf /etc/sudoers.d/99-archpost-phase2 >/dev/null; then
+      # safety net: whatever happens to phase 2, the rule is gone after 8 hours
+      sudo systemd-run --on-active=8h --unit=archpost-sudo-cleanup rm -f /etc/sudoers.d/99-archpost-phase2 >/dev/null 2>&1 || true
+    else
+      sudo rm -f /etc/sudoers.d/99-archpost-phase2
+      echo "Could not set up passwordless sudo for a background run."; return 2
+    fi
+  fi
+  : > "$P2_LOG"; status_set "starting ($n2 steps)"
+  HANDOFF=1
+  # low priority for the desktop you are working in
+  if command -v systemd-run >/dev/null && systemctl --user show-environment &>/dev/null; then
+    pre=(systemd-run --user --scope --quiet -p CPUWeight=20 -p IOWeight=20 nice -n 10 ionice -c3)
+  fi
+  # preferred: a screen session, so you can watch it (bash ~/archpost.sh --attach) and detach without stopping it
+  command -v screen >/dev/null || sudo pacman -S --needed --noconfirm screen &>/dev/null || true
+  if command -v screen >/dev/null; then
+    "${pre[@]}" screen -dmS archpost-phase2 -h 20000 "${cmd[@]}" 2>/dev/null
+    sleep 1
+    if screen -ls 2>/dev/null | grep -q '\.archpost-phase2'; then return 0; fi
+    echo "screen could not start phase 2: starting it as a plain background process."
+  fi
+  nohup setsid "${pre[@]}" "${cmd[@]}" >/dev/null 2>&1 </dev/null &
+  return 0
+}
+
+finish_background() {
+  local ok fail pend
+  ok=$(printf '%s\n' "${RESULT[@]}" | grep -c '^OK' || true)
+  fail=$(printf '%s\n' "${RESULT[@]}" | grep -c '^FAIL' || true)
+  pend=$(printf '%s\n' "${RESULT[@]}" | grep -c '^PENDING' || true)
+  status_set "finished: $ok done, $fail failed, $pend pending (log: $P2_LOG)"
+  if (( fail || pend )); then
+    notify "archpost: phase 2 finished" "$ok done, $fail failed, $pend pending. Report: bash ~/archpost.sh --report" critical
+  else
+    notify "archpost: everything is installed" "Phase 2 finished: $ok step(s) done."
+  fi
+  P2_DONE=1
+  if [[ -t 0 && -n ${STY:-} ]] && screen -ls 2>/dev/null | grep -q 'archpost-phase2.*Attached'; then
+    read -r -t 300 -p "Phase 2 is finished. Press Enter to close this window. " _ || true
+  fi
+}
+
+case $PHASE in 1|both) RUN_ORDER=("${ORDER1[@]}"); PH_LABEL="Phase 1 · " ;; 2) RUN_ORDER=("${ORDER2[@]}"); PH_LABEL="Phase 2 · " ;; esac
+[[ $PHASE == 1 ]] && PH_LABEL="Phase 1 · "
+ensure_qt_backend || true      # decided once, so no build ever asks which Qt multimedia backend to use
+[[ $PHASE == 2 ]] && new_logdir 2 || new_logdir 1
+run_steps
+print_summary
+print_report
+
+if (( BACKGROUND )); then
+  finish_background
+elif [[ $PHASE == both ]] && (( ! ABORT )); then
+  p2=1
+  if (( BG )); then start_phase2; p2=$?; else p2=2; fi
+  case $p2 in
+    0) echo
+       echo "${C_G}Phase 1 is done: the desktop is ready to use.${C_0}"
+       echo "Phase 2 (long downloads and builds) continues in the background. A notification tells you when it is done"
+       echo "or when it needs you (a step failed and waits for your decision)."
+       echo "  watch it live:  bash ~/archpost.sh --attach      (screen: detach with Ctrl-A, then D; it keeps running)"
+       echo "  progress:       bash ~/archpost.sh --status       log:  tail -f $P2_LOG"
+       notify "Phase 1 is done" "The desktop is ready. Phase 2 runs in the background: bash ~/archpost.sh --attach to watch it." ;;
+    2) RUN_ORDER=("${ORDER2[@]}"); RESULT=(); PH_LABEL="Phase 2 · "; ABORT=0; new_logdir 2
+       run_steps; print_summary; print_report ;;
+  esac
+fi
