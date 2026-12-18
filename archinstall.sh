@@ -27,9 +27,113 @@ RAM_MB=$(awk '/^MemTotal/{print int($2/1024)}' /proc/meminfo)
 
 [[ $EUID -eq 0 ]]          || { echo "Run as root (live ISO default)."; exit 1; }
 [[ -d /sys/firmware/efi ]] || { echo "UEFI boot required (set the VM to OVMF)."; exit 1; }
+# ── no internet? a connection wizard (plain text: dialog is not on the ISO and cannot be downloaded yet) ──
+# The ISO has iwd (Wi-Fi), systemd-networkd (DHCP on cable, USB tethering, Wi-Fi), ModemManager + usb_modeswitch
+# (mobile broadband) and usbmuxd (iPhone USB tethering). It has no Bluetooth stack (bluez), so Bluetooth tethering
+# is offered after the installation (archpost.sh), not here.
+iso_online() { curl -fsI --max-time 8 https://archlinux.org >/dev/null 2>&1 || ping -c1 -W3 archlinux.org &>/dev/null; }
+wait_online() { local i; for i in $(seq 1 "${1:-20}"); do iso_online && return 0; sleep 1; done; return 1; }
+pause() { read -rp "Press Enter to go back " _; }
+wifi_iwd() {
+  local dev c i ssid pw hidden; local -a nets=()
+  rfkill unblock all 2>/dev/null; systemctl start iwd 2>/dev/null; sleep 2
+  dev=$(iw dev 2>/dev/null | awk '$1=="Interface"{print $2; exit}')
+  [[ -n $dev ]] || { echo "No Wi-Fi adapter found (or its firmware is missing)."; pause; return 1; }
+  while true; do
+    echo "Scanning on $dev ..."; iwctl station "$dev" scan 2>/dev/null; sleep 4
+    mapfile -t nets < <(iw dev "$dev" scan 2>/dev/null | awk '/^BSS /{if(s!="")print sig"\t"s; s=""; sig=-100} /signal:/{sig=$2} /^\tSSID: /{sub(/^\tSSID: /,""); s=$0} END{if(s!="")print sig"\t"s}' \
+                       | sort -t$'\t' -k1,1nr | awk -F'\t' '!seen[$2]++{print $2}')
+    echo; echo "Wi-Fi networks (strongest first):"
+    for i in "${!nets[@]}"; do printf '  %2d) %s\n' $((i + 1)) "${nets[$i]}"; done
+    echo "   r) rescan   h) hidden network   0) back"
+    read -rp "Network: " c
+    hidden=0
+    case $c in
+      0|"") return 1 ;; r|R) continue ;;
+      h|H) read -rp "Network name (SSID): " ssid; [[ -n $ssid ]] || continue; hidden=1 ;;
+      *) [[ $c =~ ^[0-9]+$ ]] && (( c >= 1 && c <= ${#nets[@]} )) || continue; ssid=${nets[$((c - 1))]} ;;
+    esac
+    read -rsp "Password for \"$ssid\" (empty = open network): " pw; echo
+    local -a a=(); [[ -n $pw ]] && a=(--passphrase "$pw")
+    if (( hidden )); then iwctl "${a[@]}" station "$dev" connect-hidden "$ssid"; else iwctl "${a[@]}" station "$dev" connect "$ssid"; fi
+    echo "Waiting for an address ..."; wait_online 25 && { echo "Connected."; return 0; }
+    echo "No internet through \"$ssid\" (wrong password?)."
+  done
+}
+usb_tether() {
+  systemctl start usbmuxd 2>/dev/null
+  cat <<'TXT'
+
+Connect your phone with a USB cable and switch on USB tethering:
+  Android: Settings > Network (& internet) > Hotspot & tethering > USB tethering
+  iPhone:  Settings > Personal Hotspot > Allow Others to Join, then "Trust this computer"
+A network cable works the same way: just plug it in.
+TXT
+  echo "Waiting up to 90 seconds for the connection (Ctrl-C = back) ..."
+  wait_online 90 && { echo "Connected."; return 0; }
+  echo "No connection. Links seen:"; ip -br link | grep -v '^lo'; pause; return 1
+}
+modem_connect() {
+  local m apn pin b k v addr pfx gw dns iface
+  systemctl start ModemManager 2>/dev/null; echo "Looking for a modem ..."; sleep 5
+  m=$(mmcli -L 2>/dev/null | grep -oE '/Modem/[0-9]+' | head -n1 | grep -oE '[0-9]+$')
+  [[ -n $m ]] || { echo "No modem found (plug it in, wait a few seconds, try again)."; pause; return 1; }
+  read -rp "APN of your provider (often: internet): " apn; [[ -n $apn ]] || apn=internet
+  read -rsp "SIM PIN (empty = none): " pin; echo
+  [[ -n $pin ]] && mmcli -i "$(mmcli -m "$m" | grep -oE '/SIM/[0-9]+' | grep -oE '[0-9]+$')" --pin="$pin"
+  mmcli -m "$m" --enable; mmcli -m "$m" --simple-connect="apn=$apn" || { pause; return 1; }
+  b=$(mmcli -m "$m" | grep -oE '/Bearer/[0-9]+' | tail -n1 | grep -oE '[0-9]+$')
+  while IFS=: read -r k v; do
+    k=${k//[[:space:]]/}; v=${v# }
+    case $k in bearer.status.interface) iface=$v ;; bearer.ipv4-config.address) addr=$v ;; bearer.ipv4-config.prefix) pfx=$v ;;
+               bearer.ipv4-config.gateway) gw=$v ;; bearer.ipv4-config.dns.value\[1\]) dns=$v ;; esac
+  done < <(mmcli -b "$b" -K 2>/dev/null)
+  if [[ -n $iface && -n $addr && $addr != "--" ]]; then      # static (most modems): configure it ourselves
+    ip link set "$iface" up; ip addr add "$addr/${pfx:-32}" dev "$iface" 2>/dev/null
+    [[ -n $gw && $gw != "--" ]] && ip route replace default via "$gw" dev "$iface" || ip route replace default dev "$iface"
+    [[ -n $dns && $dns != "--" ]] && echo "nameserver $dns" > /etc/resolv.conf
+  fi
+  wait_online 30 && { echo "Connected."; return 0; }
+  echo "The modem is connected but there is no internet."; pause; return 1
+}
+bt_note() {
+  if command -v bluetoothctl >/dev/null; then
+    echo "Bluetooth: pair your phone with  bluetoothctl  (option 5, shell), then enable Bluetooth tethering on the phone."
+  else
+    cat <<'TXT'
+
+Bluetooth is not possible here: the Arch Linux ISO has no Bluetooth tools (bluez), and they
+cannot be downloaded without internet. Instead:
+  - USB tethering (option 2): phone + USB cable, the fastest way, or
+  - your phone's Wi-Fi hotspot (option 1).
+After the installation the post-install wizard can connect over Bluetooth tethering too.
+TXT
+  fi
+  pause; return 1
+}
+net_wizard() {
+  local c
+  while ! iso_online; do
+    echo
+    echo "══════ No internet connection ══════"
+    echo "  1) Wi-Fi"
+    echo "  2) Phone by USB cable (USB tethering), or a network cable"
+    echo "  3) Mobile broadband (USB modem / SIM card)"
+    echo "  4) Bluetooth (phone tethering)"
+    echo "  5) Shell: connect by hand (iwctl, mmcli, ip ...), type exit when done"
+    echo "  q) Quit"
+    read -rp "Choose: " c
+    case $c in
+      1) wifi_iwd ;; 2) usb_tether ;; 3) modem_connect ;; 4) bt_note ;;
+      5) PS1='(connect, exit = back) # ' bash --norc -i ;;
+      q|Q) echo "Installer closed."; exit 1 ;;
+    esac
+  done
+  echo "Internet connection: OK."
+}
+
 if (( ! GUI_MENUS )); then
-curl -fsI --max-time 10 https://archlinux.org >/dev/null 2>&1 || ping -c1 -W3 archlinux.org &>/dev/null \
-  || { echo "No network. Fix it first (iwctl / dhcpcd)."; exit 1; }
+iso_online || net_wizard
 # faster downloads for everything below (pacstrap uses this file too); the new system gets the same setting
 sed -i -E 's/^#?ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
 # an older ISO has an older keyring: new packages would fail their signature check (pacstrap included)
@@ -60,7 +164,7 @@ OLLAMA_PIN="0.40.14-1"
 # archpost.sh after the first boot, where you choose NVIDIA / Radeon / Intel or automatic detection.
 
 # Always installed by pacstrap (not selectable):
-BASE_PKGS="base linux linux-firmware zram-generator btrfs-progs grub efibootmgr grub-btrfs inotify-tools pacman-contrib networkmanager iwd wpa_supplicant iw wireless_tools wireless-regdb dialog vim nano sudo git base-devel openssh os-prober ntfs-3g"
+BASE_PKGS="base linux linux-firmware zram-generator btrfs-progs grub efibootmgr grub-btrfs inotify-tools pacman-contrib networkmanager iwd wpa_supplicant iw wireless_tools wireless-regdb bluez bluez-utils modemmanager usb_modeswitch dialog vim nano sudo git base-devel openssh os-prober ntfs-3g"
 
 PKG_CATS=(vm gfx desktop mon game files netfs fs virt)
 declare -A CAT_TITLE=(

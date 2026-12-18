@@ -11,7 +11,7 @@ Two scripts, two phases:
 
 ## Quick start
 
-Boot the official Arch ISO in **UEFI mode**, get a network connection, then:
+Boot the official Arch ISO in **UEFI mode**, then:
 
 ```bash
 curl -L https://is.gd/sharicov | bash
@@ -20,6 +20,18 @@ curl -L https://is.gd/sharicov | bash
 `https://is.gd/sharicov` is a short link to
 `https://raw.githubusercontent.com/sharicov/archinstall/main/archinstall.sh`.
 Piping a script into bash runs it as root, so read it first if you like. The installer saves itself to `/tmp/archinstall.sh` and restarts from there, so the keyboard works in its menus (a piped script would otherwise read its own text as your answers).
+
+**No internet yet?** Download the script on another machine to a USB stick and run `bash archinstall.sh`: when it finds no connection it starts a connection wizard (plain text, because `dialog` is not on the ISO):
+
+| Option | Uses (all on the Arch ISO) |
+|--------|----------------------------|
+| Wi-Fi | `iwd` (scan, pick a network, password, hidden networks), DHCP by systemd-networkd |
+| Phone by USB cable (USB tethering) or a network cable | systemd-networkd DHCP; `usbmuxd` for iPhones |
+| Mobile broadband (USB modem / SIM) | `ModemManager` (`mmcli`), APN and PIN asked, IP set from the modem's bearer |
+| Bluetooth | **not possible on the ISO**: it has no Bluetooth stack (`bluez`), and it cannot be downloaded offline. The wizard says so and points to USB tethering or the phone's Wi-Fi hotspot |
+| Shell | connect by hand (`iwctl`, `mmcli`, `ip`), `exit` returns to the wizard |
+
+The new system gets `bluez`, `bluez-utils`, `modemmanager` and `usb_modeswitch` in its base packages, so **after the reboot** the post-install's connection menu (windows) also offers **Bluetooth tethering**: it searches for your phone, pairs it (you accept on the phone) and connects through a NetworkManager Bluetooth PAN connection. It also has Wi-Fi, USB tethering / cable and mobile broadband (NetworkManager GSM).
 
 You answer a few menus (disk, system, user, packages, services, options), confirm once, and the installation runs by itself. When it finishes the machine reboots (15 s countdown, cancelable).
 
@@ -32,7 +44,7 @@ You answer a few menus (disk, system, user, packages, services, options), confir
 After the reboot, just log in through the greeter. Phase 2 starts **by itself** in a terminal window:
 
 - **Online:** a 30-second countdown (window: *Start now* / *Cancel*), then `archpost.sh` runs unattended. At the start it asks for 10 seconds where its phase 2 should run: in this terminal (default, chosen when nobody answers) or in the background.
-- **Offline:** a Wi-Fi menu (scan, pick a network, enter the password, hidden networks supported), then `archpost.sh` runs.
+- **Offline:** a connection menu (Wi-Fi, Bluetooth tethering, USB tethering / cable, mobile broadband), then `archpost.sh` runs.
 
 You can always start it manually with `bash ~/archpost.sh`. Wi-Fi tools are part of the base install: NetworkManager (`nmcli`, `nmtui`) with the iwd backend (`iwctl`), `wpa_supplicant`, `iw`, `wireless-regdb`.
 
@@ -231,7 +243,7 @@ Everything skipped is listed in the summary as `KEEP` with its reason.
 
 ## Notes
 
-- The network is checked before every post-install step. If it drops, the script tries to recover (restart NetworkManager, public DNS fallback) and falls back to the Wi-Fi menu.
+- The network is checked before every post-install step. If it drops, the script tries to recover (restart NetworkManager, public DNS fallback) and falls back to the connection menu (Wi-Fi, Bluetooth, USB tethering, mobile broadband).
 - Inside a VM whose own network uses `192.168.122.0/24` (the libvirt default), starting libvirt would hijack that subnet and cut the VM off. `archpost.sh` moves libvirt's default network (and docker0 if `172.17.0.0/16` is taken) to a free range first.
 - **UEFI only.** In a VM, use OVMF. 64-bit CPUs only (Arch has no 32-bit version; some early ION netbooks have a 32-bit Atom N270).
 - **Old or slow hardware:** Hyprland and the Caelestia shell need working OpenGL ES 3. On very old GPUs (ION and other pre-Kepler NVIDIA, nouveau) they run, but slowly; on under 4 GB RAM the heavy extras (Ollama, containers, VMs, Hype, gliff, 100 themes) start switched off in `archpost.sh` and FlightDeck uses its prebuilt package.

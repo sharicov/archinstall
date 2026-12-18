@@ -8,9 +8,9 @@
 # Unattended by default (AUTO=1): no menus, GPU auto-detected, every step that is not done yet runs.
 # Run with  --ask  to get the menus back.
 # If a step fails you get a menu: shell / opencode to fix it, then retry, skip or abort.
-# Network: checked before every step; if it is down the script tries to recover, then shows a Wi-Fi menu.
+# Network: checked before every step; if it is down the script tries to recover, then shows the connection menu.
 # First login: started automatically by the installer (--firstrun): 30 s countdown (Start now / Cancel)
-# when online, otherwise the Wi-Fi menu first.
+# when online, otherwise a connection menu first (Wi-Fi, Bluetooth tethering, USB tethering / cable, mobile broadband).
 # Resumable: finished steps are remembered in ~/.local/state/archpost.done.
 # Menus: graphical windows (zenity) inside the desktop, text menus (dialog) otherwise; ARCH_TUI=1 forces text menus.
 # Every menu has Back. Text menus: Right arrow = select / toggle, Left arrow = Back.
@@ -270,6 +270,79 @@ net_recover() {
   online
 }
 
+# ── no internet: a connection menu (Wi-Fi, Bluetooth tethering, USB tethering / cable, mobile broadband) ──
+net_menu() {   # returns 0 once the internet works
+  local c
+  while ! online; do
+    c=$(ui_menu "No internet connection" "How do you want to connect?" "Skip" "wifi" \
+          wifi  "Wi-Fi" \
+          bt    "Bluetooth: phone tethering" \
+          usb   "Phone by USB cable (USB tethering), or a network cable" \
+          modem "Mobile broadband (USB modem / SIM card)") || return 1
+    case $c in
+      wifi)  wifi_tui ;;
+      bt)    bt_tether ;;
+      usb)   usb_tether_wait ;;
+      modem) modem_nm ;;
+    esac
+  done
+  return 0
+}
+usb_tether_wait() {
+  local i
+  ui_msg "USB tethering" "Connect your phone with a USB cable and switch on USB tethering:\n  Android: Settings > Network (& internet) > Hotspot & tethering > USB tethering\n  iPhone: Settings > Personal Hotspot > Allow Others to Join, then Trust this computer\nA network cable works the same way.\n\nAfter OK the script waits up to 90 seconds."
+  echo "Waiting for USB tethering / cable ..."
+  for i in $(seq 1 45); do online && return 0; sleep 2; done
+  ui_msg "USB tethering" "No connection yet. Check that tethering is on, then try again."
+  return 1
+}
+modem_nm() {
+  local apn pin
+  command -v mmcli >/dev/null || { ui_msg "Mobile broadband" "ModemManager is not installed (it comes with archinstall). Use Wi-Fi, Bluetooth or USB tethering."; return 1; }
+  sudo systemctl start ModemManager; sleep 4
+  mmcli -L 2>/dev/null | grep -q '/Modem/' || { ui_msg "Mobile broadband" "No modem found. Plug it in, wait a few seconds and try again."; return 1; }
+  apn=$(ui_input "Mobile broadband" "APN of your provider (often: internet):" "internet") || return 1
+  pin=$(ui_secret "Mobile broadband" "SIM PIN (leave empty if there is none):") || return 1
+  sudo nmcli connection delete archpost-mobile &>/dev/null || true
+  sudo nmcli connection add type gsm ifname '*' con-name archpost-mobile apn "$apn" ${pin:+gsm.pin "$pin"} >/dev/null \
+    && sudo nmcli connection up archpost-mobile && { for _ in $(seq 1 15); do online && return 0; sleep 2; done; }
+  ui_msg "Mobile broadband" "The modem did not connect (APN or PIN wrong?)."
+  return 1
+}
+bt_tether() {   # pair the phone (Just Works: you accept on the phone), then a NetworkManager Bluetooth PAN connection
+  local mac name i c; local -a devs=()
+  command -v bluetoothctl >/dev/null || { ui_msg "Bluetooth" "The Bluetooth tools (bluez) are not installed (archinstall adds them). Use Wi-Fi or USB tethering."; return 1; }
+  sudo rfkill unblock bluetooth 2>/dev/null || true
+  sudo systemctl start bluetooth || { ui_msg "Bluetooth" "The Bluetooth service does not start (no adapter?)."; return 1; }
+  sleep 1; bluetoothctl power on >/dev/null 2>&1
+  ui_msg "Bluetooth tethering" "On your phone:\n  1. Turn on Bluetooth tethering (Android: Settings > Network > Hotspot & tethering > Bluetooth tethering;\n     iPhone: Settings > Personal Hotspot > Allow Others to Join).\n  2. Keep the phone's Bluetooth settings screen open, so this computer can find it.\n\nAfter OK the computer searches for 15 seconds."
+  while true; do
+    echo "Searching for Bluetooth devices ..."
+    bluetoothctl --timeout 15 scan on >/dev/null 2>&1 || true
+    devs=()
+    while read -r _ mac name; do [[ $mac =~ ^([0-9A-F]{2}:){5}[0-9A-F]{2}$ ]] && devs+=("$mac" "${name:-$mac}"); done < <(bluetoothctl devices 2>/dev/null)
+    c=$(ui_menu "Bluetooth tethering" "Pick your phone (search again if it is missing):" "Back" "" "${devs[@]}" rescan "Search again") || return 1
+    [[ $c == rescan ]] && continue
+    mac=$c; break
+  done
+  if ! bluetoothctl info "$mac" 2>/dev/null | grep -q 'Paired: yes'; then
+    echo "Pairing with $mac: accept the request on the phone ..."
+    notify "Bluetooth" "Accept the pairing request on your phone" critical
+    { echo "agent NoInputNoOutput"; echo "default-agent"; echo "pair $mac"; sleep 20; echo "trust $mac"; echo "quit"; } \
+      | timeout 40 bluetoothctl >/dev/null 2>&1 || true
+    bluetoothctl info "$mac" 2>/dev/null | grep -q 'Paired: yes' \
+      || { ui_msg "Bluetooth" "Pairing did not work. On the phone: forget this computer if it is listed, keep Bluetooth open, try again."; return 1; }
+  fi
+  bluetoothctl trust "$mac" >/dev/null 2>&1 || true
+  echo "Connecting through the phone ..."
+  sudo nmcli device connect "$mac" >/dev/null 2>&1 \
+    || { sudo nmcli connection add type bluetooth con-name "bt-tether" ifname "$mac" bt-type panu bluetooth.bdaddr "$mac" >/dev/null 2>&1 || true
+         sudo nmcli connection up "bt-tether" >/dev/null 2>&1; } || true
+  for i in $(seq 1 15); do online && return 0; sleep 2; done
+  ui_msg "Bluetooth" "Paired, but no internet through the phone. Is Bluetooth tethering switched on there?"
+  return 1
+}
+
 wifi_tui() {  # returns 0 once the internet works
   command -v nmcli >/dev/null || { echo "NetworkManager (nmcli) is missing."; return 1; }
   { type -P dialog >/dev/null || (( UI_GUI )); } || { nmtui connect; online; return; }
@@ -473,7 +546,7 @@ ensure_net() {  # 0 = online (recovers or asks for Wi-Fi when needed)
     ui_yesno "Reboot needed" "The running kernel was replaced by an upgrade, so its drivers cannot load any more.\nThe post-install continues by itself after you log in again.\n\nReboot now?" "Reboot" "Not now" defaultno && sudo reboot
     return 1
   fi
-  wifi_tui
+  net_menu
 }
 
 countdown() {  # countdown <seconds>: Enter = start now, c = cancel (returns 1)
@@ -499,7 +572,7 @@ if (( FIRSTRUN )); then
     echo "Internet connection: OK."
     countdown 30 || { echo "Cancelled. Run  $SELF_CMD  when you are ready."; exit 0; }
   else
-    echo "No internet connection: choose a Wi-Fi network (or plug in a cable)."
+    echo "No internet connection: choose how to connect (Wi-Fi, Bluetooth, USB tethering, cable, mobile broadband)."
     ensure_net || { echo "No network. Connect (nmtui / iwctl), then run  $SELF_CMD"; exit 0; }
   fi
 fi
