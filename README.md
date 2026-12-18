@@ -114,7 +114,7 @@ Unattended by default; run `bash ~/archpost.sh --ask` to get menus back. Finishe
 
 | Phase | Steps | Where |
 |-------|-------|-------|
-| **1: start working** | `gpu` (drivers), `services`, `snapper`, `caelestia`, `plugins`, `keybinds` (shortcut manager), `bluetooth`, `essentials` (Firefox, LibreOffice, notifications), `mousepad` | in front of you |
+| **1: start working** | `gpu` (drivers), `services`, `snapper`, `caelestia`, `plugins`, `keybinds` (shortcut manager), `bluetooth`, `essentials` (Firefox, LibreOffice, NewsFlash, notifications), `tailremote`, `mousepad` | in front of you |
 | **2: long downloads and builds** | `tailscale`, `trex`, `signed`, `flightdeck`, `gliff`, `mcconfig`, `hype`, `playwright`, `themes100` (4 GB), `containers`, `ollamapkg` (Ollama + ROCm/CUDA backend), `ollamagpu`, `ollama` (models), `llm`, `opencode` | in the background |
 
 - All questions are asked once, before phase 1; phase 2 never asks. Your decisions are saved to `~/.local/state/archpost/phase2.plan`.
@@ -180,7 +180,8 @@ Everything skipped is listed in the summary as `KEEP` with its reason.
 | Step | What it does |
 |------|--------------|
 | `gpu` | Phase 1. Detects NVIDIA / AMD / Intel and installs the graphics drivers (legacy NVIDIA 580xx included). The Ollama backend is its own step, `ollamapkg` |
-| `essentials` | Phase 1. Firefox, LibreOffice (`OFFICE_PKGS`, `libreoffice-fresh`), notifications; decides the Qt multimedia backend first |
+| `essentials` | Phase 1. Firefox, LibreOffice (`OFFICE_PKGS`, `libreoffice-fresh`), NewsFlash and any other pacman apps in `EARLY_APPS`, notifications; decides the Qt multimedia backend first |
+| `tailremote` | Phase 1. `yay -S tailremote`: [TailRemote](https://github.com/LewisOrton/tailremote), a remote desktop built on Tailscale. It needs the Tailscale login done by the phase-2 `tailscale` step |
 | `ollamapkg` | Phase 2. Ollama and the matching GPU backend (ROCm / CUDA, several GB), removes another vendor's backend if you agree, enables the `ollama` service if you chose it. A pin in `IgnorePkg` from an earlier run shows up as a conflict: unpin and update, or keep it |
 | `services` | Enables and starts the services you chose in `archinstall.sh` (sshd, fstrim, paccache, grub-btrfsd, docker, libvirtd, ollama, ...) |
 | `ollamagpu` | Gives the `ollama` service GPU access and prints diagnostics |

@@ -377,6 +377,7 @@ HYPE_REPO=https://github.com/omacom/hype.git      # Markdown presentations (PDF 
 HYPE_DIR=$HOME/.local/share/hype
 THEMES_REPO=https://github.com/bjarneo/100-themes  # 100 Omarchy themes x 5 variants for Hype; the clone is about 4 GB (backgrounds)
 THEMES_DIR=$HOME/.local/share/100-themes
+EARLY_APPS="newsflash"            # more apps installed in phase 1 with the essentials (pacman names, space-separated)
 OFFICE_PKGS="libreoffice-fresh"   # office suite installed in phase 1 (libreoffice-still for the stable branch)
 TREX_LANGS="eng heb chi_sim rus deu fra"   # Tesseract language packs for TRex (tesseract-data-<lang>); use e.g. -l heb+eng
 PDF_HANDLER=signed.desktop   # default PDF app (jsignpdf.desktop would be JSignPdf)
@@ -404,7 +405,8 @@ MODELS="qwen3.5:9b qwen3-coder"   # space-separated tags from ollama.com/library
 YAY_OPTS=(--noconfirm --answerclean None --answerdiff None --answeredit None --answerupgrade None --removemake)
 
 STEP_LIST='gpu|Graphics drivers (NVIDIA / Radeon / Intel / auto)|on
-essentials|Essentials: Firefox, LibreOffice, notifications (phase 1)|on
+essentials|Essentials: Firefox, LibreOffice, NewsFlash, notifications (phase 1)|on
+tailremote|TailRemote: remote desktop over Tailscale (AUR tailremote, phase 1)|on
 ollamapkg|Ollama + GPU backend, large download (phase 2, background)|on
 services|Start and enable services|on
 ollamagpu|Ollama GPU access + diagnostics (for the chosen GPU)|on
@@ -571,12 +573,12 @@ auto_gpu() {  # unattended GPU choice
 
 # Two phases. Phase 1 is what you need to start working (drivers, desktop shell, shortcut manager, browser, office);
 # phase 2 is everything with a long download or compilation and runs in the background while you use the system.
-ORDER1=(gpu services snapper caelestia plugins keybinds bluetooth essentials mousepad)
+ORDER1=(gpu services snapper caelestia plugins keybinds bluetooth essentials tailremote mousepad)
 ORDER2=(tailscale trex signed lsw flightdeck gliff mcconfig hype playwright themes100 containers ollamapkg ollamagpu ollama llm opencode)
 ORDER=("${ORDER1[@]}" "${ORDER2[@]}")
 phase_of() { local i; for i in "${ORDER2[@]}"; do [[ $i == "$1" ]] && { echo 2; return; }; done; echo 1; }
 declare -A TITLE=(
-  [gpu]="Graphics drivers"                       [essentials]="Essentials (Firefox, LibreOffice)"  [ollamapkg]="Ollama + GPU backend"
+  [gpu]="Graphics drivers"                       [essentials]="Essentials (Firefox, LibreOffice, NewsFlash)"  [tailremote]="TailRemote"  [ollamapkg]="Ollama + GPU backend"
   [services]="Starting and enabling services"
   [ollamagpu]="Ollama GPU access + diagnostics"  [snapper]="Btrfs snapshots (snapper + snap-pac)"
   [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"
@@ -658,9 +660,11 @@ probe_ollamapkg() {
 
 probe_essentials() {
   local p; local -a miss=()
-  for p in firefox $OFFICE_PKGS libnotify; do inst "$p" || miss+=("$p"); done
-  if ((${#miss[@]})); then st essentials missing "not installed: ${miss[*]}"; else st essentials ok "Firefox and $OFFICE_PKGS installed"; fi
+  for p in firefox $OFFICE_PKGS $EARLY_APPS libnotify; do inst "$p" || miss+=("$p"); done
+  if ((${#miss[@]})); then st essentials missing "not installed: ${miss[*]}"; else st essentials ok "Firefox, $OFFICE_PKGS, $EARLY_APPS installed"; fi
 }
+
+probe_tailremote() { if inst tailremote; then st tailremote ok "tailremote installed"; else st tailremote missing "not installed"; fi; }
 
 probe_services() {
   local u; local -a down=() absent=()
@@ -1181,8 +1185,15 @@ step_essentials() {
   # what a desktop needs on day one: web browser, office suite, desktop notifications
   local p
   ensure_qt_backend
-  sudo pacman -S --needed --noconfirm firefox $OFFICE_PKGS libnotify xdg-utils
-  for p in firefox $OFFICE_PKGS; do inst "$p" || { echo "$p was not installed."; exit 1; }; done
+  sudo pacman -S --needed --noconfirm firefox $OFFICE_PKGS $EARLY_APPS libnotify xdg-utils
+  for p in firefox $OFFICE_PKGS $EARLY_APPS; do inst "$p" || { echo "$p was not installed."; exit 1; }; done
+}
+
+step_tailremote() {
+  # TailRemote: low-latency remote desktop built on Tailscale (the Tailscale daemon itself is the tailscale step, phase 2)
+  yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" tailremote
+  command -v tailremote >/dev/null || inst tailremote || { echo "tailremote was not installed."; exit 1; }
+  echo "TailRemote installed: run  tailremote  (needs Tailscale logged in: the tailscale step does that)"
 }
 
 ensure_wallpaper() {
