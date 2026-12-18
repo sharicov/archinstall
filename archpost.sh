@@ -664,7 +664,13 @@ probe_essentials() {
   if ((${#miss[@]})); then st essentials missing "not installed: ${miss[*]}"; else st essentials ok "Firefox, $OFFICE_PKGS, $EARLY_APPS installed"; fi
 }
 
-probe_tailremote() { if inst tailremote; then st tailremote ok "tailremote installed"; else st tailremote missing "not installed"; fi; }
+probe_tailremote() {
+  inst tailremote || { st tailremote missing "not installed"; return; }
+  if ! systemctl --user show-environment &>/dev/null; then st tailremote ok "installed (no user session to check tailremote-host.service)"
+  elif systemctl --user is-enabled --quiet tailremote-host.service && systemctl --user is-active --quiet tailremote-host.service; then
+    st tailremote ok "installed, tailremote-host.service enabled and running"
+  else st tailremote partial "installed, tailremote-host.service is not enabled or not running"; fi
+}
 
 probe_services() {
   local u; local -a down=() absent=()
@@ -1193,6 +1199,21 @@ step_tailremote() {
   # TailRemote: low-latency remote desktop built on Tailscale (the Tailscale daemon itself is the tailscale step, phase 2)
   yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" tailremote
   command -v tailremote >/dev/null || inst tailremote || { echo "tailremote was not installed."; exit 1; }
+  # the host service: a systemd USER unit, so it needs your session (systemctl --user)
+  local u=tailremote-host.service
+  if ! systemctl --user show-environment &>/dev/null; then
+    echo "No systemd user session here: log in to Hyprland and run archpost.sh again, it enables $u then."
+    exit 75
+  fi
+  systemctl --user daemon-reload
+  if ! systemctl --user cat "$u" &>/dev/null; then
+    echo "   warning: $u does not exist: the tailremote package did not install it."
+  elif ! timeout 60 systemctl --user enable --now "$u"; then
+    echo "   warning: could not enable and start $u; trying to enable it only"
+    timeout 60 systemctl --user enable "$u" || { echo "Could not enable $u."; exit 1; }
+    echo "   journal of $u:"; journalctl --user -u "$u" -n 12 --no-pager 2>&1 | sed 's/^/     /' || true
+    echo "   (it starts at the next login; it probably needs Tailscale logged in first: the tailscale step of phase 2)"
+  fi
   echo "TailRemote installed: run  tailremote  (needs Tailscale logged in: the tailscale step does that)"
 }
 
