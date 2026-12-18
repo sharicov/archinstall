@@ -289,9 +289,27 @@ fi
 (( RAM_MB < 3072 )) && OSEL[aihelper]=off     # the helper model needs about 2 GB of free memory
 
 GiB=1073741824; MiB=1048576
-LIVE_DISK=""
+LIVE_DISK="" LIVE_DISKS=" "
 _src=$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null || true)
 [[ -n $_src ]] && LIVE_DISK=/dev/$(lsblk -no PKNAME "$_src" 2>/dev/null | head -1)
+# Disks that must never be offered as the install target: the one the ISO booted from, and the one this script runs
+# from. With Ventoy the ISO is a device-mapper device ("ventoy"), so its real USB stick is found through the mapping's
+# underlying devices (/sys/block/dm-*/slaves), and the stick's data partition is where the scripts usually sit.
+live_disks() {
+  local d s b
+  [[ -n $LIVE_DISK && $LIVE_DISK != /dev/ ]] && echo "$LIVE_DISK"
+  for d in /sys/block/dm-*; do
+    [[ -r $d/dm/name && $(<"$d/dm/name") == [Vv]entoy* ]] || continue
+    for s in "$d"/slaves/*; do b=$(lsblk -no PKNAME "/dev/${s##*/}" 2>/dev/null | head -1); echo "/dev/${b:-${s##*/}}"; done
+  done
+  s=$(findmnt -no SOURCE -T "$SELF" 2>/dev/null)
+  if [[ $s == /dev/* ]]; then
+    if [[ $s == /dev/mapper/* || $s == /dev/dm-* ]]; then
+      for b in /sys/class/block/"$(basename "$(readlink -f "$s")")"/slaves/*; do echo "/dev/$(lsblk -no PKNAME "/dev/${b##*/}" 2>/dev/null | head -1)"; done
+    else b=$(lsblk -no PKNAME "$s" 2>/dev/null | head -1); [[ -n $b ]] && echo "/dev/$b"; fi
+  fi
+}
+LIVE_DISKS=" $(live_disks 2>/dev/null | grep -v '^/dev/$' | sort -u | tr '\n' ' ')"
 MODE="" ARCH_GIB=0 SHRINK_PART="" SHRINK_GIB=0 SHRINK_START_B=0
 DISK="" HOST_NAME="archvm" TZ_NAME="UTC" LOCALE="en_US.UTF-8"
 USERNAME="" USERPASS="" ROOTPASS="" PASS_OK=0
@@ -596,7 +614,7 @@ Nothing is changed until you start the installation." "Back" "${m:-}" \
 choose_disk() {
   local -a items=(); local n s m pt fr
   while read -r n s m; do
-    [[ -n $LIVE_DISK && $n == "$LIVE_DISK" ]] && continue
+    [[ $LIVE_DISKS == *" $n "* ]] && continue      # the live USB / Ventoy stick / the stick this script runs from
     pt=$(lsblk -dno PTTYPE "$n"); fr=$(largest_free "$n" | awk '{print $3}')
     items+=("$n" "$s  ${m:-disk}  [${pt:-no table}]  free: $( [[ -n $fr ]] && echo "$(gib "$fr") GiB" || echo none )")
   done < <(lsblk -dpno NAME,SIZE,MODEL -e7,11)
@@ -938,75 +956,19 @@ mount_target() {  # idempotent: (re)mounts the new system under /mnt
 
 # archpost.sh: from POST_URL, or from a local copy (next to this script, $PWD, /root, /tmp)
 fetch_post() {
-  local f src="${BASH_SOURCE[0]%/*}"
+  local f src="${SELF%/*}"
   [[ -s /tmp/archpost.sh ]] && { echo "Using /tmp/archpost.sh"; return 0; }
+  # a copy next to this script (USB stick, Ventoy partition ...) is your own version: it wins over the download
+  for f in "$src/archpost.sh" "$PWD/archpost.sh" /root/archpost.sh; do
+    [[ -s $f ]] && { cp "$f" /tmp/archpost.sh; echo "Using the local copy $f"; return 0; }
+  done
   if [[ -n $POST_URL && $POST_URL != *YOUR_USER* ]]; then
     curl -fsSL --retry 3 "$POST_URL" -o /tmp/archpost.sh && [[ -s /tmp/archpost.sh ]] && { echo "Downloaded archpost.sh from $POST_URL"; return 0; }
     echo "Download from $POST_URL failed."
-  else
-    echo "POST_URL is not set (still the YOUR_USER placeholder); looking for a local copy."
   fi
-  for f in "$src/archpost.sh" "$PWD/archpost.sh" /root/archpost.sh; do
-    [[ -s $f ]] && { cp "$f" /tmp/archpost.sh; echo "Using local copy $f"; return 0; }
-  done
-  echo "archpost.sh NOT FOUND. Fix: set POST_URL at the top of this script, or put the file at /tmp/archpost.sh"
+  echo "archpost.sh NOT FOUND. Fix: put it next to archinstall.sh or at /tmp/archpost.sh"
   echo "(use the shell entry of the failure menu, e.g. scp it over), then choose retry."
   return 1
-}
-
-# ── work that needs no answers: runs in the background while you go through the menus ──
-PREP_LOG=/tmp/archinstall-prep.log PREP_PID=""
-prep_bg() {
-  local i
-  {
-    echo "== $(date '+%T') preparation started"
-    # keep the fastest mirrors (the ISO's own reflector run sorts by age, not speed)
-    for i in $(seq 1 60); do systemctl is-active --quiet reflector.service || break; sleep 1; done
-    if command -v reflector >/dev/null; then
-      if timeout 90 reflector --protocol https --age 12 --latest 30 --fastest 10 --sort rate --download-timeout 4 \
-           --save /tmp/mirrorlist.fast && grep -q '^Server' /tmp/mirrorlist.fast; then
-        cp /tmp/mirrorlist.fast /etc/pacman.d/mirrorlist; echo "fastest mirrors: $(grep -c '^Server' /etc/pacman.d/mirrorlist)"
-      else echo "mirror ranking failed: keeping the ISO's list"; fi
-    fi
-    install_opencode || echo "opencode could not be installed now (retried in stage 1)"
-    fetch_post || true
-    echo "== $(date '+%T') preparation done"
-  } >>"$PREP_LOG" 2>&1 </dev/null
-}
-
-# ── graphical menus: a minimal Wayland kiosk (cage) running zenity, when the hardware allows it ──
-gui_possible() {
-  [[ ${ARCH_TUI:-0} == 1 ]] && return 1                       # forced text menus
-  [[ -z ${SSH_CONNECTION:-} ]] || return 1                      # over SSH the menus belong in your SSH window
-  [[ $(tty 2>/dev/null) =~ ^/dev/tty[0-9]+$ ]] || return 1      # only on the machine's own console
-  compgen -G '/dev/dri/card*' >/dev/null || return 1           # a display driver with KMS
-  (( RAM_MB >= 3500 )) || return 1                              # the live system runs from RAM: ~400 MB more for this
-  return 0
-}
-gui_bootstrap() {   # installs cage + zenity into the live system; 1 = use text menus
-  local log=/tmp/archinstall-gui.log
-  gui_possible || return 1
-  echo "Preparing graphical menus (cage + zenity, about 100 MB; text menus if this fails) ..."
-  mount -o remount,size=$(( RAM_MB / 2 ))M /run/archiso/cowspace 2>/dev/null || true
-  for _ in $(seq 1 60); do systemctl is-active --quiet reflector.service || break; sleep 1; done
-  timeout 240 pacman -S --needed --noconfirm cage zenity ttf-dejavu >>"$log" 2>&1 || { echo "   could not install them: text menus."; return 1; }
-  zenity --version >>"$log" 2>&1 || { echo "   zenity does not start on this ISO: text menus."; return 1; }
-  return 0
-}
-gui_menus() {   # runs the menus in cage; 0 = answers saved, 1 = use text menus (quitting there exits)
-  local r
-  rm -f "$ANSWERS" "$GUI_QUIT"
-  for r in "" pixman; do      # GPU renderer first, then software rendering (old or unsupported graphics)
-    WLR_RENDERER=$r WLR_RENDERER_ALLOW_SOFTWARE=1 cage -ds -- bash "$SELF" --gui-menus >>/tmp/archinstall-gui.log 2>&1 </dev/tty
-    [[ -f $GUI_QUIT ]] && { clear; echo "Installer closed."; exit 0; }
-    [[ -s $ANSWERS ]] && return 0
-  done
-  echo "The graphical menus did not start (see /tmp/archinstall-gui.log): text menus."
-  return 1
-}
-save_answers() {   # the menu results, for the console process that runs the install (root-only file)
-  ( umask 077; declare -p PSEL SSEL OSEL DISK MODE ARCH_GIB SHRINK_PART SHRINK_GIB EFI_PART ROOT_PART \
-      HOST_NAME TZ_NAME LOCALE USERNAME USERPASS ROOTPASS PASS_OK > "$ANSWERS" )
 }
 
 # ───────────────────────────────── stages ─────────────────────────────────────

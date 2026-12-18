@@ -21,6 +21,20 @@ curl -L https://is.gd/sharicov | bash
 `https://raw.githubusercontent.com/sharicov/archinstall/main/archinstall.sh`.
 Piping a script into bash runs it as root, so read it first if you like. The installer saves itself to `/tmp/archinstall.sh` and restarts from there, so the keyboard works in its menus (a piped script would otherwise read its own text as your answers).
 
+### From a Ventoy stick (scripts next to the ISO)
+
+Copy `archinstall.sh` and `archpost.sh` to the Ventoy partition (where the ISO files are), boot the Arch ISO from Ventoy, then:
+
+```bash
+mkdir -p /mnt/usb
+mount /dev/mapper/VentoyPart /mnt/usb 2>/dev/null || mount "$(blkid -L Ventoy)" /mnt/usb
+bash /mnt/usb/archinstall.sh
+```
+
+- If `mount` says **device busy**: your Ventoy is older than 1.1.18. Update Ventoy (your ISOs stay), or set `VTOY_LINUX_REMOUNT` to `1` in its Global Control plugin (VentoyPlugson).
+- The installer then uses **the `archpost.sh` next to it** (your version) instead of downloading the one on GitHub, and copies it into the new system.
+- The Ventoy stick is never offered as an install target (found through Ventoy's device-mapper device and through the script's own location).
+
 **No internet yet?** Download the script on another machine to a USB stick and run `bash archinstall.sh`: when it finds no connection it starts a connection wizard (plain text, because `dialog` is not on the ISO):
 
 | Option | Uses (all on the Arch ISO) |
