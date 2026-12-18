@@ -160,7 +160,8 @@ groups|Add user to render,video,docker,libvirt|on
 ollamachown|Ollama: chown data dir + GPU access (render,video)|on
 opencode|Download opencode in the live environment (AI help during install)|on
 autoreboot|Reboot automatically when finished (15 s countdown)|on
-defer|Faster install: VMs, Docker, gaming and big GUI tools install after the first login|on'
+defer|Faster install: VMs, Docker, gaming and big GUI tools install after the first login|on
+aihelper|Local AI helper for opencode: Ollama + qwen3:1.7b (about 1.5 GB, works offline)|on'
 # With the "defer" option these chosen packages are NOT installed before the reboot: archpost.sh installs them after
 # the first login (its "deferred" step, phase 2), enables their services and adds you to their groups. The install
 # before the reboot then only carries what the desktop needs, which makes it several minutes shorter.
@@ -181,6 +182,7 @@ if (( RAM_MB < 4096 )); then
   while IFS='|' read -r _k _d _s; do [[ -n $_k ]] && PSEL[$_k]=off; done <<<"${CAT_PKGS[virt]}"$'\n'"${CAT_PKGS[game]}"
   for _k in docker libvirtd ollama; do SSEL[$_k]=off; done
 fi
+(( RAM_MB < 3072 )) && OSEL[aihelper]=off     # the helper model needs about 2 GB of free memory
 
 GiB=1073741824; MiB=1048576
 LIVE_DISK=""
@@ -238,18 +240,45 @@ ui_menu() {
 }
 
 # ui_check TITLE TEXT BACK_LABEL  tag item on|off ...   -> prints the ticked tags, one per line
+# "Select all" / "Select none" buttons redraw the list. UI_COLS="Head1|Head2|..." = each item is "f1|f2|..." and is
+# shown as columns (windows) or as one line (text menus).
 ui_check() {
-  local title=$1 text=$2 back=$3 k d s; shift 3
-  if (( UI_GUI )); then
-    local -a rows=()
-    while (($#)); do k=$1 d=$2 s=$3; shift 3; rows+=("$([[ $s == on ]] && echo TRUE || echo FALSE)" "$k" "$d"); done
-    _zen --list --checklist --title="$title" --text="$(_gtxt "$text")" --ok-label="Done" --cancel-label="$back" \
-         --width=900 --height=620 --column="On" --column=tag --column="Item" --hide-column=2 --print-column=2 \
-         --separator=$'\n' "${rows[@]}" || return 1
-  else
-    _dlg --title "$title" --ok-label "Done" --cancel-label "$back" --separate-output \
-         --checklist "$text\nSPACE or → = toggle   ENTER = done   ← = back (changes dropped)" 0 0 0 "$@" || return 1
-  fi
+  local title=$1 text=$2 back=$3 k d s rc out i; shift 3
+  local -a tags=() items=() states=()
+  while (($#)); do tags+=("$1"); items+=("$2"); states+=("$3"); shift 3; done
+  while true; do
+    if (( UI_GUI )); then
+      local -a rows=() cols=(--column="On" --column=tag); local IFS_OLD=$IFS
+      if [[ -n ${UI_COLS:-} ]]; then IFS='|' read -ra hs <<<"$UI_COLS"; for k in "${hs[@]}"; do cols+=(--column="$k"); done
+      else cols+=(--column="Item"); fi
+      IFS=$IFS_OLD
+      for i in "${!tags[@]}"; do
+        rows+=("$([[ ${states[$i]} == on ]] && echo TRUE || echo FALSE)" "${tags[$i]}")
+        if [[ -n ${UI_COLS:-} ]]; then IFS='|' read -ra fs <<<"${items[$i]}"; rows+=("${fs[@]}"); else rows+=("${items[$i]}"); fi
+      done
+      out=$(_zen --list --checklist --title="$title" --text="$(_gtxt "$text")" --ok-label="Done" --cancel-label="$back" \
+           --extra-button="Select all" --extra-button="Select none" --width=980 --height=640 "${cols[@]}" \
+           --hide-column=2 --print-column=2 --separator=$'\n' "${rows[@]}"); rc=$?
+      case $out in "Select all") rc=3 ;; "Select none") rc=4 ;; esac
+    else
+      local -a args=()
+      for i in "${!tags[@]}"; do
+        d=${items[$i]}
+        if [[ -n ${UI_COLS:-} ]]; then IFS='|' read -ra fs <<<"$d"; d=$(printf '%-22.22s %-8s %-16s %s' "${fs[@]}"); fi
+        args+=("${tags[$i]}" "${d:0:110}" "${states[$i]}")
+      done
+      out=$(_dlg --title "$title" --ok-label "Done" --cancel-label "$back" --extra-button --extra-label "All" \
+            --help-button --help-label "None" --separate-output \
+            --checklist "$text\nSPACE or → = toggle   ENTER = done   ← = back   All / None = tick everything / nothing" 0 0 0 "${args[@]}"); rc=$?
+      case $rc in 3) rc=3 ;; 2) rc=4 ;; esac
+    fi
+    case $rc in
+      0) printf '%s\n' "$out"; return 0 ;;
+      3) for i in "${!states[@]}"; do states[$i]=on; done ;;
+      4) for i in "${!states[@]}"; do states[$i]=off; done ;;
+      *) return 1 ;;
+    esac
+  done
 }
 
 # ui_yesno TITLE TEXT YES_LABEL NO_LABEL [defaultno] [timeout_s]   (0 = yes; 1 = no/back; 5 = timeout)
@@ -1064,6 +1093,8 @@ st_packages() {
     pk+=("$k")
   done
   [[ ${OSEL[defer]} == on ]] && echo "Deferred to after the first login (archpost.sh): $(deferred_list | tr '\n' ' ')"
+  # local AI helper: the Ollama runtime now (small, CPU); archpost.sh pulls the model at the first login
+  [[ ${OSEL[aihelper]:-off} == on ]] && pk+=(ollama)
 
   # Audio stack first, with pipewire-jack named explicitly. Otherwise a package such as qemu-full pulls in
   # jack2 (the default provider under --noconfirm), which conflicts with pipewire-jack and aborts the
@@ -1172,6 +1203,7 @@ WRAP
 st_services() {
   local u unit f d
   mount_target
+  [[ ${OSEL[aihelper]:-off} == on ]] && SSEL[ollama]=on     # the AI helper needs the Ollama server
   for u in "${!SSEL[@]}"; do
     [[ ${SSEL[$u]} == on ]] || continue
     unit=$u; [[ $u == *.* ]] || unit="$u.service"

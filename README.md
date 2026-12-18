@@ -45,7 +45,11 @@ You can always start it manually with `bash ~/archpost.sh`. Wi-Fi tools are part
 3. **User** - username, password (optionally the same for root)
 4. **Packages** - categories with check lists
 5. **Services** - what to enable at boot
-6. **Options** - multilib, yay, GRUB flags, `defer` (big optional packages after the first login), and so on
+6. **Options** - multilib, yay, GRUB flags, `defer` (big optional packages after the first login), `aihelper` (local AI helper for opencode), and so on
+
+Every check list (packages, services, options) has **Select all** and **Select none** (`All` / `None` buttons in text menus).
+
+**Local AI helper** (`aihelper`, on by default from 3 GB RAM): the installer adds the Ollama runtime, and `archpost.sh` downloads `qwen3:1.7b` (about 1.4 GB) in the background as soon as it starts and sets it as opencode's default model (`ollama/opencode-helper`, a copy with a larger context window). So the *opencode* entry of the failure menu gives technical help during the post-install even offline and without an account; `/connect` in opencode switches to a cloud model for better answers. An opencode model you already chose is kept. qwen3 rather than a DeepSeek-R1 distill: opencode works through tool calls, and the R1 distills do not support tools in Ollama.
 
 **Low-RAM machines** (under 4 GB, for example a 1.5 GB netbook): VMs, gaming, Docker, libvirt and Ollama start switched off (you can still tick them), the menus are text menus, and the new system gets a swap file (`@swap` subvolume, 2x RAM, 2-8 GB) next to zram.
 
@@ -128,6 +132,7 @@ Unattended by default; run `bash ~/archpost.sh --ask` to get menus back. Finishe
 | **1: usable desktop** | `gpu` (drivers), `services`, `snapper`, `caelestia`, `plugins`, `bluetooth`, `keybinds` (shortcut manager), `essentials` (Firefox, LibreOffice, NewsFlash, notifications), `tailscale`, `tailremote` | in this terminal |
 | **2: the rest** | `deferred` (what archinstall left for now), `mousepad`, `trex`, `signed`, `lsw`, `flightdeck`, `gliff`, `mcconfig`, `hype`, `playwright`, `themes100` (4 GB), `containers`, `ollamapkg`, `ollamagpu`, `ollama` (models), `llm`, `opencode` | in this terminal right after phase 1 (default), or in the background |
 
+- **Names:** phase 1 is called the **Desktop** part and phase 2 the **Extras** in the menus. The existing-system list shows each step as *Step · Part · Status · Details*, with the status in words: installed, not installed, incomplete, update available, CONFLICT.
 - All questions are asked once, before phase 1. Your decisions are saved to `~/.local/state/archpost/phase2.plan`.
 - **Where phase 2 runs** is asked at the start (10 seconds; no answer = this terminal). `--fg` / `--no-background` and `--bg` decide without asking.
 - **Menus** are windows (zenity) inside the desktop and text menus otherwise, with Back everywhere (← / → in text menus, as in the installer). `--ask` turns the whole setup into a wizard where Back returns to the previous question.

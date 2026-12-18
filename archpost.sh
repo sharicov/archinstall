@@ -368,18 +368,45 @@ ui_menu() {
 }
 
 # ui_check TITLE TEXT BACK_LABEL  tag item on|off ...   -> prints the ticked tags, one per line
+# "Select all" / "Select none" buttons redraw the list. UI_COLS="Head1|Head2|..." = each item is "f1|f2|..." and is
+# shown as columns (windows) or as one line (text menus).
 ui_check() {
-  local title=$1 text=$2 back=$3 k d s; shift 3
-  if (( UI_GUI )); then
-    local -a rows=()
-    while (($#)); do k=$1 d=$2 s=$3; shift 3; rows+=("$([[ $s == on ]] && echo TRUE || echo FALSE)" "$k" "$d"); done
-    _zen --list --checklist --title="$title" --text="$(_gtxt "$text")" --ok-label="Done" --cancel-label="$back" \
-         --width=900 --height=620 --column="On" --column=tag --column="Item" --hide-column=2 --print-column=2 \
-         --separator=$'\n' "${rows[@]}" || return 1
-  else
-    _dlg --title "$title" --ok-label "Done" --cancel-label "$back" --separate-output \
-         --checklist "$text\nSPACE or → = toggle   ENTER = done   ← = back (changes dropped)" 0 0 0 "$@" || return 1
-  fi
+  local title=$1 text=$2 back=$3 k d s rc out i; shift 3
+  local -a tags=() items=() states=()
+  while (($#)); do tags+=("$1"); items+=("$2"); states+=("$3"); shift 3; done
+  while true; do
+    if (( UI_GUI )); then
+      local -a rows=() cols=(--column="On" --column=tag); local IFS_OLD=$IFS
+      if [[ -n ${UI_COLS:-} ]]; then IFS='|' read -ra hs <<<"$UI_COLS"; for k in "${hs[@]}"; do cols+=(--column="$k"); done
+      else cols+=(--column="Item"); fi
+      IFS=$IFS_OLD
+      for i in "${!tags[@]}"; do
+        rows+=("$([[ ${states[$i]} == on ]] && echo TRUE || echo FALSE)" "${tags[$i]}")
+        if [[ -n ${UI_COLS:-} ]]; then IFS='|' read -ra fs <<<"${items[$i]}"; rows+=("${fs[@]}"); else rows+=("${items[$i]}"); fi
+      done
+      out=$(_zen --list --checklist --title="$title" --text="$(_gtxt "$text")" --ok-label="Done" --cancel-label="$back" \
+           --extra-button="Select all" --extra-button="Select none" --width=980 --height=640 "${cols[@]}" \
+           --hide-column=2 --print-column=2 --separator=$'\n' "${rows[@]}"); rc=$?
+      case $out in "Select all") rc=3 ;; "Select none") rc=4 ;; esac
+    else
+      local -a args=()
+      for i in "${!tags[@]}"; do
+        d=${items[$i]}
+        if [[ -n ${UI_COLS:-} ]]; then IFS='|' read -ra fs <<<"$d"; d=$(printf '%-22.22s %-8s %-16s %s' "${fs[@]}"); fi
+        args+=("${tags[$i]}" "${d:0:110}" "${states[$i]}")
+      done
+      out=$(_dlg --title "$title" --ok-label "Done" --cancel-label "$back" --extra-button --extra-label "All" \
+            --help-button --help-label "None" --separate-output \
+            --checklist "$text\nSPACE or → = toggle   ENTER = done   ← = back   All / None = tick everything / nothing" 0 0 0 "${args[@]}"); rc=$?
+      case $rc in 3) rc=3 ;; 2) rc=4 ;; esac
+    fi
+    case $rc in
+      0) printf '%s\n' "$out"; return 0 ;;
+      3) for i in "${!states[@]}"; do states[$i]=on; done ;;
+      4) for i in "${!states[@]}"; do states[$i]=off; done ;;
+      *) return 1 ;;
+    esac
+  done
 }
 
 # ui_yesno TITLE TEXT YES_LABEL NO_LABEL [defaultno] [timeout_s]   (0 = yes; 1 = no/back; 5 = timeout)
@@ -541,10 +568,10 @@ MODELS=auto
 YAY_OPTS=(--noconfirm --answerclean None --answerdiff None --answeredit None --answerupgrade None --removemake)
 
 STEP_LIST='gpu|Graphics drivers (NVIDIA / Radeon / Intel / auto)|on
-essentials|Essentials: Firefox, LibreOffice, NewsFlash, notifications (phase 1)|on
-tailremote|TailRemote: remote desktop in the browser over Tailscale (AUR tailremote, phase 1)|on
+essentials|Essentials: Firefox, LibreOffice, NewsFlash, notifications|on
+tailremote|TailRemote: remote desktop in the browser over Tailscale (AUR tailremote)|on
 deferred|Packages archinstall left for after the first login (VMs, Docker, gaming, GUI tools)|on
-ollamapkg|Ollama + GPU backend, large download (phase 2, background)|on
+ollamapkg|Ollama + GPU backend, large download|on
 services|Start and enable services|on
 ollamagpu|Ollama GPU access + diagnostics (for the chosen GPU)|on
 snapper|Configure snapper for / (+ snap-pac, timers)|on
@@ -558,13 +585,13 @@ bluetooth|Bluetooth: service, blueman tray applet (autostart), Caelestia shell r
 mcconfig|mc_config: Midnight Commander for games and ROMs|on
 flightdeck|FlightDeck: Hyprland / Caelestia configuration manager (AUR)|on
 gliff|gliff: Hyprland remote desktop over SSH (built from source)|on
-mousepad|Mousepad text editor, default for text files (phase 2)|on
+mousepad|Mousepad text editor, default for text files|on
 signed|Signed: PDF editor from Omarchy (default for PDF files)|on
 lsw|LSW: Windows 11 in a VM with native Wayland windows (AUR lsw-bin)|on
 hype|Hype: Markdown presentations, export to PDF / PowerPoint (built from source)|on
 themes100|100 Omarchy themes for Hype (about 4 GB download, plus the installed copies)|on
 trex|TRex: screen OCR in 6 languages + QR codes (Python venv)|on
-tailscale|Tailscale: install, enable tailscaled, log in (phase 1: login page in Firefox + QR code)|on
+tailscale|Tailscale: install, enable tailscaled, log in (login page in Firefox + QR code)|on
 opencode|Install opencode (AI CLI for fixing the OS)|on
 plugins|Caelestia shell plugins (right after caelestia install, same session)|on'
 
@@ -1197,7 +1224,8 @@ scan_state() {
   done
 }
 
-state_tag() { case $1 in ok) echo "ok     " ;; missing) echo "missing" ;; partial) echo "partial" ;; outdated) echo "outdated" ;; conflict) echo "CONFLICT" ;; esac; }
+state_tag() { case $1 in ok) echo "installed" ;; missing) echo "not installed" ;; partial) echo "incomplete" ;; outdated) echo "update available" ;; conflict) echo "CONFLICT" ;; esac; }
+part_name() { [[ $(phase_of "$1") == 1 ]] && echo "Desktop" || echo "Extras"; }   # phase 1 / phase 2, in words
 
 mark_outdated() {          # mark_outdated ID REPO: an ok step becomes "outdated" when GitHub has a newer commit
   [[ ${PST[$1]} == ok ]] || return 0
@@ -1217,10 +1245,12 @@ mark_outdated_dir() {      # mark_outdated_dir ID DIR REPO: the same for a persi
 show_scan() {
   local id c
   echo; echo "════════ Existing system: what is already there ════════"
+  printf '%-30s %-8s %-17s %s\n' "Step" "Part" "Status" "Details"
   for id in "${SEL_ORDER[@]}"; do
     case ${PST[$id]} in ok) c=$C_G ;; conflict) c=$C_R ;; *) c=$C_Y ;; esac
-    printf '%s%-9s%s %-11s %s\n' "$c" "$(state_tag "${PST[$id]}")" "$C_0" "$id" "${PINFO[$id]}"
+    printf '%-30.30s %-8s %s%-17s%s %s\n' "${TITLE[$id]}" "$(part_name "$id")" "$c" "$(state_tag "${PST[$id]}")" "$C_0" "${PINFO[$id]}"
   done
+  echo "Part: Desktop = installed first (a usable desktop), Extras = installed after it."
   echo
 }
 
@@ -1254,11 +1284,12 @@ existing_flow() {
       for id in "${SEL_ORDER[@]}"; do STEP[$id]=${SAVED[$id]}; done
       KEPT=(); ACTION=(); RES=(); args=()
       for id in "${SEL_ORDER[@]}"; do
-        lbl=$(printf 'p%s %s  %s' "$(phase_of "$id")" "$(state_tag "${PST[$id]}")" "${PINFO[$id]}")
-        args+=("$id" "${lbl:0:64}" "${STEP[$id]}")
+        local st_w det; st_w=$(state_tag "${PST[$id]}"); det=${PINFO[$id]//|/-}
+        [[ $det == "$st_w" || $det == "not installed" && $st_w == "not installed" ]] && det=""
+        args+=("$id" "${TITLE[$id]//|/-}|$(part_name "$id")|$st_w|$det" "${STEP[$id]}")
       done
-      out=$(ui_check "Existing system: what should run?" \
-          "ok = already there (tick = update/reinstall)   missing/partial = install   CONFLICT = you decide next" "Quit" "${args[@]}") \
+      out=$(UI_COLS="Step|Part|Status|Details" ui_check "Existing system: what should run?" \
+          "Ticked steps run. Part: Desktop = installed first (a usable desktop), Extras = installed after it.\nStatus: installed (tick it to update or reinstall), not installed / incomplete (ticked: will be installed), update available, CONFLICT (you decide next)." "Quit" "${args[@]}") \
         || { ui_yesno "Quit" "Quit without changing anything?" "Quit" "Back" defaultno && exit 0; continue; }
       for id in "${SEL_ORDER[@]}"; do STEP[$id]=off; done
       while read -r k; do [[ -n $k ]] && STEP[$k]=on; done <<<"$out"
@@ -1346,7 +1377,7 @@ if [[ $PHASE == 2 && -f $PLAN_FILE ]]; then load_plan; USE_PLAN=1; echo "Phase 2
 if [[ $PHASE == both && -z $BG ]] && (( ! BACKGROUND )); then
   BG=0
   if (( ! YES )); then
-    ui_yesno "Phase 2" "Phase 1 builds a usable desktop (drivers, Caelestia, browser, office, Tailscale, TailRemote).\nPhase 2 then installs the rest (long downloads and builds).\n\nWhere should phase 2 run?\n  This terminal: right after phase 1, you see everything (default; chosen in 10 seconds).\n  Background: you keep working; a notification comes when it is done." \
+    ui_yesno "Extras" "First the Desktop part: drivers, Caelestia, browser, office, Tailscale, TailRemote.\nThen the Extras: everything else (long downloads and builds).\n\nWhere should the Extras run?\n  This terminal: right after the Desktop part, you see everything (default; chosen in 10 seconds).\n  Background: you keep working; a notification comes when they are done." \
       "This terminal" "Background" "" 10
     [[ $? == 1 ]] && BG=1
   fi
@@ -1369,7 +1400,7 @@ else
   while (( stage <= 5 )); do
     case $stage in
       1) if (( ! EXISTING )); then
-           pick "Post-install steps: phase 1 (usable desktop) first, then phase 2 (long downloads/builds)" "$STEP_LIST" STEP "Quit" \
+           pick "Post-install steps (the Desktop part runs first, then the Extras)" "$STEP_LIST" STEP "Quit" \
              || { ui_yesno "Quit" "Quit the post-install?" "Quit" "Back" defaultno && exit 0; continue; }
          fi ;;
       2) if [[ ${STEP[gpu]} == on || ${STEP[ollamapkg]} == on ]]; then
@@ -2324,7 +2355,7 @@ fix_opencode() {
   export PATH="$HOME/.opencode/bin:$PATH"
   command -v opencode >/dev/null || { ensure_net; ( set -e; step_opencode ); } || true
   command -v opencode >/dev/null || { echo "opencode is not available."; return 0; }
-  printf '\n%sopencode: log in to a provider first (/connect). Suggested message:%s\n' "$C_Y" "$C_0"
+  printf '\n%sopencode: it uses the local helper model (ollama/%s, works offline) when it is ready; /connect switches to a\ncloud provider (better answers). Suggested message:%s\n' "$C_Y" "$AI_HELPER_NAME" "$C_0"
   echo "  The Arch post-install step \"$CUR\" failed. Read the output, find the cause and fix it."
   ( cd "$HOME" && opencode ) || true
 }
@@ -2511,6 +2542,49 @@ finish_background() {
   fi
 }
 
+# ── local AI helper for opencode: Ollama + a small model with tool calling, so the failure menu's opencode entry
+# works offline and without an account. qwen3:1.7b (about 1.4 GB) instead of a DeepSeek-R1 distill: opencode works
+# through tool calls, which the R1 distills do not support in Ollama. Started first thing, pulled in the background.
+AI_HELPER_MODEL=qwen3:1.7b AI_HELPER_NAME=opencode-helper
+ai_helper_wanted() {
+  if [[ -f $CHOICES ]]; then chose opt aihelper; else (( RAM_MB >= 3072 )); fi
+}
+opencode_local_config() {   # adds the local model to ~/.config/opencode/opencode.json (keeps everything else)
+  python3 - "$HOME/.config/opencode/opencode.json" "$AI_HELPER_NAME" <<'PY'
+import json, os, sys
+path, name = sys.argv[1], sys.argv[2]
+os.makedirs(os.path.dirname(path), exist_ok=True)
+try:
+    cfg = json.load(open(path))
+except Exception:
+    cfg = {}
+cfg.setdefault("$schema", "https://opencode.ai/config.json")
+prov = cfg.setdefault("provider", {}).setdefault("ollama", {})
+prov.setdefault("npm", "@ai-sdk/openai-compatible")
+prov.setdefault("name", "Ollama (local)")
+prov.setdefault("options", {}).setdefault("baseURL", "http://localhost:11434/v1")
+prov.setdefault("models", {})[name] = {"name": "Local helper (qwen3 1.7B, offline)", "tools": True}
+cfg.setdefault("model", "ollama/" + name)        # default only when you have not chosen one yourself
+json.dump(cfg, open(path, "w"), indent=2)
+PY
+}
+ai_helper_start() {
+  ai_helper_wanted || return 0
+  command -v ollama >/dev/null || sudo pacman -S --needed --noconfirm ollama >/dev/null 2>&1 || { echo "AI helper: could not install ollama."; return 0; }
+  sudo systemctl enable --now ollama >/dev/null 2>&1 || true
+  opencode_local_config || true
+  # a bigger context than Ollama's default: opencode's instructions and tools alone take several thousand tokens
+  local ctx=8192; (( RAM_MB >= 8192 )) && ctx=16384
+  if ollama list 2>/dev/null | awk '{print $1}' | grep -qx "$AI_HELPER_NAME:latest"; then return 0; fi
+  echo "AI helper: downloading $AI_HELPER_MODEL in the background for opencode (log: $RUNDIR/aihelper.log)."
+  ( for _ in $(seq 1 30); do curl -fs http://127.0.0.1:11434 >/dev/null && break; sleep 2; done
+    nice -n 10 ollama pull "$AI_HELPER_MODEL" \
+      && printf 'FROM %s\nPARAMETER num_ctx %s\n' "$AI_HELPER_MODEL" "$ctx" > "$RUNDIR/helper.Modelfile" \
+      && ollama create "$AI_HELPER_NAME" -f "$RUNDIR/helper.Modelfile" \
+      && echo "AI helper ready: opencode uses ollama/$AI_HELPER_NAME ($(date '+%T'))"
+  ) >>"$RUNDIR/aihelper.log" 2>&1 &
+}
+
 # ── speed ──
 ensure_build_speed() {   # same settings archinstall writes: parallel AUR builds (limited by RAM), no LTO, no compression
   local f=/etc/makepkg.conf.d/zz-archinstall-speed.conf
@@ -2573,6 +2647,7 @@ case $PHASE in 1|both) RUN_ORDER=("${ORDER1[@]}"); PH_LABEL="Phase 1 · " ;; 2) 
 ensure_qt_backend || true      # decided once, so no build ever asks which Qt multimedia backend to use
 [[ $PHASE == 2 ]] && new_logdir 2 || new_logdir 1
 ensure_build_speed || true
+(( BACKGROUND )) || ai_helper_start || true
 (( BACKGROUND )) || start_prefetch || true
 run_steps
 print_summary
