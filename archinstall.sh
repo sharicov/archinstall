@@ -256,7 +256,7 @@ ui_check() {
         rows+=("$([[ ${states[$i]} == on ]] && echo TRUE || echo FALSE)" "${tags[$i]}")
         if [[ -n ${UI_COLS:-} ]]; then IFS='|' read -ra fs <<<"${items[$i]}"; rows+=("${fs[@]}"); else rows+=("${items[$i]}"); fi
       done
-      out=$(_zen --list --checklist --title="$title" --text="$(_gtxt "$text")" --ok-label="Done" --cancel-label="$back" \
+      out=$(_zen --list --checklist --title="$title" --text="$(_gtxt "$text")" --ok-label="Next" --cancel-label="$back" \
            --extra-button="Select all" --extra-button="Select none" --width=980 --height=640 "${cols[@]}" \
            --hide-column=2 --print-column=2 --separator=$'\n' "${rows[@]}"); rc=$?
       case $out in "Select all") rc=3 ;; "Select none") rc=4 ;; esac
@@ -267,9 +267,9 @@ ui_check() {
         if [[ -n ${UI_COLS:-} ]]; then IFS='|' read -ra fs <<<"$d"; d=$(printf '%-22.22s %-8s %-16s %s' "${fs[@]}"); fi
         args+=("${tags[$i]}" "${d:0:110}" "${states[$i]}")
       done
-      out=$(_dlg --title "$title" --ok-label "Done" --cancel-label "$back" --extra-button --extra-label "All" \
+      out=$(_dlg --title "$title" --ok-label "Next" --cancel-label "$back" --extra-button --extra-label "All" \
             --help-button --help-label "None" --separate-output \
-            --checklist "$text\nSPACE or → = toggle   ENTER = done   ← = back   All / None = tick everything / nothing" 0 0 0 "${args[@]}"); rc=$?
+            --checklist "$text\nSPACE or → = toggle   ENTER = next   ← = back   All / None = tick everything / nothing" 0 0 0 "${args[@]}"); rc=$?
       case $rc in 3) rc=3 ;; 2) rc=4 ;; esac
     fi
     case $rc in

@@ -384,7 +384,7 @@ ui_check() {
         rows+=("$([[ ${states[$i]} == on ]] && echo TRUE || echo FALSE)" "${tags[$i]}")
         if [[ -n ${UI_COLS:-} ]]; then IFS='|' read -ra fs <<<"${items[$i]}"; rows+=("${fs[@]}"); else rows+=("${items[$i]}"); fi
       done
-      out=$(_zen --list --checklist --title="$title" --text="$(_gtxt "$text")" --ok-label="Done" --cancel-label="$back" \
+      out=$(_zen --list --checklist --title="$title" --text="$(_gtxt "$text")" --ok-label="Next" --cancel-label="$back" \
            --extra-button="Select all" --extra-button="Select none" --width=980 --height=640 "${cols[@]}" \
            --hide-column=2 --print-column=2 --separator=$'\n' "${rows[@]}"); rc=$?
       case $out in "Select all") rc=3 ;; "Select none") rc=4 ;; esac
@@ -395,9 +395,9 @@ ui_check() {
         if [[ -n ${UI_COLS:-} ]]; then IFS='|' read -ra fs <<<"$d"; d=$(printf '%-22.22s %-8s %-16s %s' "${fs[@]}"); fi
         args+=("${tags[$i]}" "${d:0:110}" "${states[$i]}")
       done
-      out=$(_dlg --title "$title" --ok-label "Done" --cancel-label "$back" --extra-button --extra-label "All" \
+      out=$(_dlg --title "$title" --ok-label "Next" --cancel-label "$back" --extra-button --extra-label "All" \
             --help-button --help-label "None" --separate-output \
-            --checklist "$text\nSPACE or → = toggle   ENTER = done   ← = back   All / None = tick everything / nothing" 0 0 0 "${args[@]}"); rc=$?
+            --checklist "$text\nSPACE or → = toggle   ENTER = next   ← = back   All / None = tick everything / nothing" 0 0 0 "${args[@]}"); rc=$?
       case $rc in 3) rc=3 ;; 2) rc=4 ;; esac
     fi
     case $rc in
@@ -930,6 +930,14 @@ except Exception: sys.exit(0)
 print(((d.get("CertDomains") or [""])[0]).rstrip("."))' 2>/dev/null || true
 }
 tr_net_error()   { tailremote status 2>/dev/null | sed -n 's/^NetworkError:[[:space:]]*//p' | head -n1 || true; }
+tr_pkg() {   # the installed TailRemote package (tailremote, tailremote-bin, -git, a local .pkg.tar.zst ...); 1 = none
+  local p b
+  p=$(pacman -Qq 2>/dev/null | grep -E '^tailremote([-_].+)?$' | head -n1 || true)
+  [[ -z $p ]] && b=$(command -v tailremote 2>/dev/null) && p=$(pacman -Qqo "$b" 2>/dev/null || echo "(no package: $b)")
+  [[ -n $p ]] && { echo "$p"; return 0; }
+  return 1
+}
+tr_installed() { tr_pkg >/dev/null; }
 tr_serve_ok()    { [[ $(tailscale serve status 2>/dev/null) == *:7443* ]]; }
 ts_login() {   # ts_login [timeout s]: log this machine in to Tailscale, made impossible to miss: a banner and a QR code in
                # the terminal, the login page opened in your browser, and a notification with the link every 3 minutes
@@ -968,7 +976,7 @@ finish_remote_setup() {   # the parts of tailscale / tailremote that wait for yo
     ts_login 1800 || return 0
   fi
   ts_operator_ok || sudo tailscale set --operator="${USER:-$(id -un)}"
-  if inst tailremote && ! { tr_serve_ok && [[ -z $(tr_net_error) ]]; }; then
+  if tr_installed && ! { tr_serve_ok && [[ -z $(tr_net_error) ]]; }; then
     ( set -eEuo pipefail; tailremote_link 900 ) || true
   fi
   return 0
@@ -982,7 +990,7 @@ ts_reminder() {   # loud reminder at the end of a phase while Tailscale is insta
 }
 
 probe_tailremote() {
-  inst tailremote || { st tailremote missing "not installed"; return; }
+  tr_installed || { st tailremote missing "not installed"; return; }
   if ! systemctl --user show-environment &>/dev/null; then st tailremote ok "installed (no user session to check $TR_UNIT)"; return; fi
   if ! { systemctl --user is-enabled --quiet $TR_UNIT && systemctl --user is-active --quiet $TR_UNIT; }; then
     st tailremote partial "installed, $TR_UNIT is not enabled or not running"; return
@@ -1618,8 +1626,11 @@ step_essentials() {
 step_tailremote() {
   # TailRemote (LewisOrton/tailremote): remote desktop in any browser (phone included) over Tailscale. Runs right after
   # the tailscale step: see the helpers above probe_tailremote for what "tailscale serve" needs.
-  yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" tailremote
-  command -v tailremote >/dev/null || inst tailremote || { echo "tailremote was not installed."; exit 1; }
+  local pkg; pkg=$(tr_pkg || true)
+  if [[ -z $pkg ]]; then yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" tailremote
+  elif [[ ${ACTION[tailremote]:-install} == update && $pkg != "(no package"* ]]; then yay -S "${YAY_OPTS[@]}" "$pkg"
+  else echo "TailRemote is installed ($pkg)."; fi
+  tr_installed || { echo "tailremote was not installed."; exit 1; }
   # the host service: a systemd USER unit, so it needs your session (systemctl --user)
   if ! systemctl --user show-environment &>/dev/null; then
     echo "No systemd user session here: log in to Hyprland and run  $SELF_CMD  again, it enables $TR_UNIT then."
@@ -2242,7 +2253,7 @@ step_tailscale() {
   ts_operator_ok || sudo tailscale set --operator="${USER:-$(id -un)}"
   [[ -n $(ts_cert_domain) ]] || echo "   note: HTTPS certificates are off ($TS_ADMIN_DNS); the tailremote step needs them on."
   # TailRemote already installed (earlier run): restart its host so it retries Serve with the new login
-  if inst tailremote && systemctl --user is-active --quiet $TR_UNIT 2>/dev/null; then
+  if tr_installed && systemctl --user is-active --quiet $TR_UNIT 2>/dev/null; then
     systemctl --user restart $TR_UNIT || true
   fi
   echo "Tailscale up: $(tailscale ip -4 | head -n1)"
