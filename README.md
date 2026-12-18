@@ -14,18 +14,24 @@ Two scripts, two phases:
 Boot the official Arch ISO in **UEFI mode**, get a network connection, then:
 
 ```bash
-bash <(curl -sL https://is.gd/sharicov)
+curl -L https://is.gd/sharicov | bash
 ```
 
 `https://is.gd/sharicov` is a short link to
 `https://raw.githubusercontent.com/sharicov/archinstall/main/archinstall.sh`.
-Piping a script into bash runs it as root, so read it first if you like.
+Piping a script into bash runs it as root, so read it first if you like. The installer saves itself to `/tmp/archinstall.sh` and restarts from there, so the keyboard works in its menus (a piped script would otherwise read its own text as your answers).
 
 You answer a few menus (disk, system, user, packages, services, options), confirm once, and the installation runs by itself. When it finishes the machine reboots (15 s countdown, cancelable).
 
+**Menus are graphical when the hardware allows it.** On the machine's own console, with a working display driver and at least 3.5 GB RAM, the installer first downloads a minimal graphical environment (the `cage` kiosk compositor with `zenity` windows, about 100 MB into the live system's RAM) and shows the menus as windows; GPU rendering first, software rendering if that fails. Otherwise (over SSH, too little RAM, no display driver, or if anything fails) you get the same menus as text (`dialog`). `ARCH_TUI=1` forces text menus. The installation itself always runs on the console, with the stage output and the failure menu.
+
+**Every menu has Back** to the screen before it (disk list → install mode → partition → size → confirmation; username → password → root password). In text menus, **→ selects** (or toggles in check lists) and **← goes back**; text fields keep their normal arrow keys. In windows, Enter selects and Esc goes back.
+
+**Faster install before the reboot:** while you answer the menus the installer already ranks the fastest mirrors, downloads opencode and fetches `archpost.sh` in the background; pacman downloads 10 packages at a time; and with the `defer` option (on by default) the big optional packages (VMs, Docker, gaming, large GUI tools) are installed after the first login instead, by `archpost.sh`.
+
 After the reboot, just log in through the greeter. Phase 2 starts **by itself** in a terminal window:
 
-- **Online:** a 30-second countdown (`Enter` = start now, `c` = cancel), then `archpost.sh` runs unattended.
+- **Online:** a 30-second countdown (window: *Start now* / *Cancel*), then `archpost.sh` runs unattended. At the start it asks for 10 seconds where its phase 2 should run: in this terminal (default, chosen when nobody answers) or in the background.
 - **Offline:** a Wi-Fi menu (scan, pick a network, enter the password, hidden networks supported), then `archpost.sh` runs.
 
 You can always start it manually with `bash ~/archpost.sh`. Wi-Fi tools are part of the base install: NetworkManager (`nmcli`, `nmtui`) with the iwd backend (`iwctl`), `wpa_supplicant`, `iw`, `wireless-regdb`.
@@ -39,7 +45,9 @@ You can always start it manually with `bash ~/archpost.sh`. Wi-Fi tools are part
 3. **User** - username, password (optionally the same for root)
 4. **Packages** - categories with check lists
 5. **Services** - what to enable at boot
-6. **Options** - multilib, yay, GRUB flags, and so on
+6. **Options** - multilib, yay, GRUB flags, `defer` (big optional packages after the first login), and so on
+
+**Low-RAM machines** (under 4 GB, for example a 1.5 GB netbook): VMs, gaming, Docker, libvirt and Ollama start switched off (you can still tick them), the menus are text menus, and the new system gets a swap file (`@swap` subvolume, 2x RAM, 2-8 GB) next to zram.
 
 Nothing is changed on disk until you confirm the final review.
 
@@ -53,7 +61,8 @@ Nothing is changed on disk until you confirm the final review.
 | 4 | **Wipe disk** | Erases the whole disk |
 
 Layout created: a 1 GiB EFI partition (FAT32) and a btrfs root (`zstd:1`) with the subvolumes
-`@  @home  @log  @snapshots  @pkg  @docker  @ollama  @libvirt`.
+`@  @home  @log  @snapshots  @pkg  @docker  @ollama  @libvirt` (plus `@swap` with a swap file on machines under 4 GB RAM).
+Every install gets zram (compressed swap in RAM: half the RAM, at most 8 GB) through `zram-generator`.
 
 > **Back up first.** Modes 2-4 can destroy data. If the reused EFI partition (mode 3) is shared with another OS such as Windows, its boot files are erased too.
 
@@ -61,12 +70,12 @@ Layout created: a 1 GiB EFI partition (FAT32) and a btrfs root (`zstd:1`) with t
 
 Every phase announces itself, for example `STAGE 7/12: Boot loader creation (GRUB)`:
 
-1. Live environment: installer tools, **opencode** download, `archpost.sh` fetch
+1. Live environment: waits for the background preparation (fastest mirrors, **opencode**, `archpost.sh`) that ran during the menus
 2. Disk preparation
 3. Partitioning
 4. Filesystems and btrfs subvolumes
 5. Base system installation (pacstrap)
-6. System configuration (time, locale, hostname, users, pacman)
+6. System configuration (time, locale, hostname, users, pacman, zram, faster AUR builds)
 7. Boot loader creation (GRUB, os-prober)
 8. AUR helper (yay)
 9. Packages installation
@@ -102,27 +111,33 @@ opencode ([anomalyco/opencode](https://github.com/anomalyco/opencode)) is downlo
 | Filesystem & disk tools | btrfs-assistant, compsize, duperemove, gparted, testdisk, ddrescue and more |
 | Containers, VMs & AI | Docker, QEMU, libvirt, virt-manager, OVMF, swtpm, Playwright |
 
-Every entry can be toggled in the menu; the defaults live at the top of `archinstall.sh`. AUR packages are built unattended through `yay`. GPU drivers are handled in phase 2.
+Every entry can be toggled in the menu; the defaults live at the top of `archinstall.sh`. AUR packages are built unattended through `yay` (any AUR package you tick switches the yay option on). GPU drivers are handled in phase 2. `DEFER_PKGS` at the top of `archinstall.sh` lists what the `defer` option leaves for after the first login.
+
+**AUR builds are faster** on the new system: `/etc/makepkg.conf.d/zz-archinstall-speed.conf` sets one compile job per core but at most one per 1.5 GB of RAM (so C++ builds do not run out of memory on small machines), turns off link-time optimisation and does not compress locally built packages.
 
 ## Phase 2: `archpost.sh`
 
 Unattended by default; run `bash ~/archpost.sh --ask` to get menus back. Finished steps are remembered in `~/.local/state/archpost.done`, so re-running only does what is left. A failed step offers the same retry / shell / opencode / skip / abort menu.
 
-### Two phases: use the system now, the rest installs in the background
+### Two phases: a usable desktop first, then the rest
 
 `archpost.sh` runs in two phases so the new installation is usable as soon as possible:
 
 | Phase | Steps | Where |
 |-------|-------|-------|
-| **1: start working** | `gpu` (drivers), `services`, `snapper`, `caelestia`, `plugins`, `keybinds` (shortcut manager), `bluetooth`, `essentials` (Firefox, LibreOffice, NewsFlash, notifications), `tailremote`, `mousepad` | in front of you |
-| **2: long downloads and builds** | `tailscale`, `trex`, `signed`, `flightdeck`, `gliff`, `mcconfig`, `hype`, `playwright`, `themes100` (4 GB), `containers`, `ollamapkg` (Ollama + ROCm/CUDA backend), `ollamagpu`, `ollama` (models), `llm`, `opencode` | in the background |
+| **1: usable desktop** | `gpu` (drivers), `services`, `snapper`, `caelestia`, `plugins`, `bluetooth`, `keybinds` (shortcut manager), `essentials` (Firefox, LibreOffice, NewsFlash, notifications), `tailscale`, `tailremote` | in this terminal |
+| **2: the rest** | `deferred` (what archinstall left for now), `mousepad`, `trex`, `signed`, `lsw`, `flightdeck`, `gliff`, `mcconfig`, `hype`, `playwright`, `themes100` (4 GB), `containers`, `ollamapkg`, `ollamagpu`, `ollama` (models), `llm`, `opencode` | in this terminal right after phase 1 (default), or in the background |
 
-- All questions are asked once, before phase 1; phase 2 never asks. Your decisions are saved to `~/.local/state/archpost/phase2.plan`.
-- Phase 2 runs in a **screen** session (`archpost-phase2`, installed on demand) at low priority (nice 10, low CPU and IO weight under `systemd-run --user` when available). Watch it live with `bash ~/archpost.sh --attach` (same as `screen -x archpost-phase2`); detach with **Ctrl-A, then D**, or just close the terminal: it keeps running. Without screen it falls back to a plain detached process. Output also goes to `~/.local/state/archpost/phase2.log`; `bash ~/archpost.sh --status` shows the current step.
-- **A failed step in phase 2 waits for you inside that screen window** (retry, shell, opencode, skip, abort) and a notification says so. If nobody answers within 10 minutes (`ARCHPOST_FAIL_TIMEOUT`, in seconds) the step is skipped and the next one starts; run `archpost.sh` again later to retry it.
-- **Passwordless sudo:** a detached process cannot ask for your password, so phase 1 sets up passwordless sudo until phase 2 ends (the installer's temporary rule on a fresh install, otherwise `/etc/sudoers.d/99-archpost-phase2`, checked with `visudo`). It is removed when phase 2 finishes; if phase 2 is interrupted (reboot), it is resumed at the next login, and a safety timer deletes our own rule after 8 hours at the latest.
+- All questions are asked once, before phase 1. Your decisions are saved to `~/.local/state/archpost/phase2.plan`.
+- **Where phase 2 runs** is asked at the start (10 seconds; no answer = this terminal). `--fg` / `--no-background` and `--bg` decide without asking.
+- **Menus** are windows (zenity) inside the desktop and text menus otherwise, with Back everywhere (← / → in text menus, as in the installer). `--ask` turns the whole setup into a wizard where Back returns to the previous question.
+- **Speed:** while phase 1 builds Caelestia, the repo packages of the coming steps (phase 1 first, then phase 2) are downloaded in the background straight into pacman's cache (`~/.local/state/archpost/prefetch.log`).
+- **Tailscale / TailRemote never block:** the login gets 3 minutes inside phase 1 (banner, QR code, login page in Firefox, notifications). If you are not there, everything else goes on, and the login (and TailRemote's HTTPS check) waits for you at the very end, or while phase 2 runs in the background.
+- In the background, phase 2 runs in a **screen** session (`archpost-phase2`, installed on demand) at low priority (nice 10, low CPU and IO weight under `systemd-run --user` when available). Watch it live with `bash ~/archpost.sh --attach` (same as `screen -x archpost-phase2`); detach with **Ctrl-A, then D**, or just close the terminal: it keeps running. Without screen it falls back to a plain detached process. Output also goes to `~/.local/state/archpost/phase2.log`; `bash ~/archpost.sh --status` shows the current step.
+- **A failed step opens a window** inside the desktop (retry, show the log, shell or opencode in a new terminal window, skip, abort), also for a background phase 2; without a desktop the menu is in the terminal (or the screen window) and a notification says so. If nobody answers within 10 minutes (`ARCHPOST_FAIL_TIMEOUT`, in seconds) the step is skipped and the next one starts; run `archpost.sh` again later to retry it.
+- **Passwordless sudo:** a detached process cannot ask for your password, so phase 1 sets up passwordless sudo until phase 2 ends (the installer's temporary rule on a fresh install, otherwise `/etc/sudoers.d/zz-archpost-phase2`, checked with `visudo`). The password, if needed, is asked in your terminal **before** phase 2 leaves it, and the rule is tested with `sudo -n -k` (it must work without the cached password). `zz` makes it the last file sudo reads, because the last matching rule wins and a later `%wheel ALL=(ALL) ALL` would otherwise bring the password prompt back. If it still does not take effect, phase 2 runs in the foreground instead. A background phase 2 never asks for a password: it stops and notifies you. It is removed when phase 2 finishes; if phase 2 is interrupted (reboot), it is resumed at the next login, and a safety timer deletes our own rule after 8 hours at the latest.
 - Do not run `pacman` yourself while phase 2 installs packages (database lock); wait for the notification.
-- `--phase 1` / `--phase 2` run one phase, `--no-background` runs phase 2 right after phase 1 in the same terminal (with the retry menu).
+- `--phase 1` / `--phase 2` run one phase.
 - The Tailscale login URL arrives as a notification (critical) and in the log.
 - Qt multimedia needs one backend and two packages provide it, so pacman and yay used to ask. The script now decides once: `qt6-multimedia-ffmpeg`, unless gstreamer is already installed. yay is also fed Enter for any other provider question, so nothing waits for input.
 
@@ -179,9 +194,10 @@ Everything skipped is listed in the summary as `KEEP` with its reason.
 
 | Step | What it does |
 |------|--------------|
-| `gpu` | Phase 1. Detects NVIDIA / AMD / Intel and installs the graphics drivers (legacy NVIDIA 580xx included). The Ollama backend is its own step, `ollamapkg` |
+| `gpu` | Phase 1. Detects every GPU and its generation from the PCI id. NVIDIA: Turing and newer (GTX 16xx, RTX) get `nvidia-open`; Maxwell / Pascal / Volta (GTX 750-10xx, GTX 860M GM107) the AUR `nvidia-580xx` driver; Kepler and older (ION, GT/GTX 2xx-7xx, GTX 560M, GTX 860M GK104) have no driver that builds on current kernels and use **nouveau** (Mesa, `vulkan-nouveau`). AMD: Vega and newer with ROCm; older cards (or the `radeon` kernel driver) get Vulkan and VA-API only. Intel: both VA-API drivers (old and new chips). Hybrid laptops (Intel/AMD screen + NVIDIA chip): the NVIDIA driver for that generation plus `nvidia-prime` (`prime-run APP`). The Ollama backend is its own step, `ollamapkg` |
 | `essentials` | Phase 1. Firefox, LibreOffice (`OFFICE_PKGS`, `libreoffice-fresh`), NewsFlash and any other pacman apps in `EARLY_APPS`, notifications; decides the Qt multimedia backend first |
-| `tailremote` | Phase 1. `yay -S tailremote`: [TailRemote](https://github.com/LewisOrton/tailremote), a remote desktop built on Tailscale, then `systemctl --user enable --now tailremote-host.service` (needs your Hyprland session; without one the step ends as pending and finishes on the next run). It needs the Tailscale login done by the phase-2 `tailscale` step |
+| `tailremote` | Phase 1, right after `tailscale`. `yay -S tailremote`: [TailRemote](https://github.com/LewisOrton/tailremote), remote desktop in any browser (phone too) over Tailscale. Enables `tailremote-host.service` (a user unit: needs your Hyprland session, otherwise the step ends as pending), makes your user the Tailscale operator, opens `tailscale0` in ufw when ufw is active, then checks that Tailscale Serve publishes `https://<host>.<tailnet>.ts.net:7443`. **One manual step:** enable MagicDNS and *HTTPS Certificates* at https://login.tailscale.com/admin/dns; the step opens that page and waits 3 minutes, the rest of the wait happens at the end of the run (without them `tailremote status` shows `NetworkError: tailscale serve failed (exit -1)`). Connect: Tailscale app on the phone, then open the printed link or scan the QR code from `tailremote`. Don't run `tailremote up` while the service runs (port 7442 is already taken) |
+| `deferred` | Phase 2, first. Installs what the installer's `defer` option left for after the first login (`defer=` lines in `~/.local/state/archinstall.choices`), enables their services (docker, libvirtd) if you chose them, and adds you to the `docker` / `libvirt` groups (active at the next login) |
 | `ollamapkg` | Phase 2. Ollama and the matching GPU backend (ROCm / CUDA, several GB), removes another vendor's backend if you agree, enables the `ollama` service if you chose it. A pin in `IgnorePkg` from an earlier run shows up as a conflict: unpin and update, or keep it |
 | `services` | Enables and starts the services you chose in `archinstall.sh` (sshd, fstrim, paccache, grub-btrfsd, docker, libvirtd, ollama, ...) |
 | `ollamagpu` | Gives the `ollama` service GPU access and prints diagnostics |
@@ -191,7 +207,7 @@ Everything skipped is listed in the summary as `KEEP` with its reason.
 | `keybinds` | Installs [sharicov/keybind-menu](https://github.com/sharicov/keybind-menu) (`lua`, `wofi`, `wtype`): searchable shortcut menu on `SUPER + ALT + K`. Runs after `plugins` because it needs Caelestia's Lua config and its loader line must stay last in `hypr-user.lua` |
 | `bluetooth` | Installs `bluez`, `bluez-utils` and `blueman` (only here, not in the installer menus), `sudo systemctl enable --now bluetooth`, reloads the shell with `qs -c caelestia`, starts `blueman-applet` and adds it to the Hyprland autostart in `hypr-user.lua`. Runs before `keybinds` so the keybind-menu loader line stays last in that file |
 | `containers` | Portainer (`https://localhost:9443`) and Open WebUI (`http://localhost:8080`) |
-| `ollama` | Pulls `qwen3.5:9b` and `qwen3-coder`, then checks GPU use |
+| `ollama` | Pulls models that fit your graphics memory (`MODELS=auto`): 40 GB+ `qwen4`; 24 GB `qwen3.8:27b` + `qwen3-coder:30b`; 20 GB `qwen3.8:27b` + `qwen2.5-coder:14b`; 12-16 GB `qwen3.5:9b` + `qwen2.5-coder:14b`; 10 GB `qwen3.5:9b` + `qwen2.5-coder:7b`; 6-8 GB `qwen3:8b` + `qwen2.5-coder:7b`; 4 GB `qwen3:4b` + `qwen2.5-coder:3b`. Without a usable GPU (nouveau, Intel) a small CPU model sized by RAM; under 4 GB RAM none. Then checks GPU use |
 | `llm` | Copies `chat_web.py` and `index.html` from [sharicov/web_chat_ollama](https://github.com/sharicov/web_chat_ollama) into `~/llm` (list is `LLM_FILES` at the top of `archpost.sh`) |
 | `mcconfig` | Runs [sharicov/mc_config](https://github.com/sharicov/mc_config): Midnight Commander skin, hotlist, `.exe` via gamescope + umu, ROM and archive associations, VirusTotal menu entry |
 | `flightdeck` | `yay -S astra-flightdeck`: FlightDeck, a Hyprland / Caelestia configuration manager (Qt 6, builds from source, so it takes a while; set `FLIGHTDECK_PKG=astra-flightdeck-bin` at the top of `archpost.sh` for the precompiled package) |
@@ -203,16 +219,17 @@ Everything skipped is listed in the summary as `KEEP` with its reason.
 | `themes100` | Clones [bjarneo/100-themes](https://github.com/bjarneo/100-themes) (`--depth 1`, about 4 GB) to `~/.local/share/100-themes` and runs `./install.sh --all` into `~/.config/omarchy/themes` for Hype's theme picker | The upstream `install.sh` exits 1 even on success when it runs from a clone, so success is judged by the installed theme folders instead
 | `trex` | [TRex](https://github.com/amebalabs/trex-linux): screen OCR and QR codes on Wayland. Installs `grim slurp wl-clipboard tesseract zbar` and the language packs of `TREX_LANGS` (`eng heb chi_sim rus deu fra`), creates a venv in `~/.local/share/trex/venv` with `pip install trex-ocr`, and links `~/.local/bin/trex` (no `activate.fish` needed). Checks `tesseract --list-langs` and `trex --help`. Use: `trex`, `trex --qr --open-urls`, `trex -l heb+eng -o stdout` |
 | `playwright` | `playwright install firefox` |
-| `tailscale` | `pacman -S tailscale`, `systemctl enable tailscaled`, starts it and runs `tailscale up --operator=$USER` (prints a login URL for your browser; skipped if already logged in). If the kernel was updated earlier in the run, `tun` cannot load: the step ends as `REBOOT` and continues after a reboot |
+| `tailscale` | Phase 1. `pacman -S tailscale`, `systemctl enable tailscaled`, then `tailscale up --operator=$USER --qr`: a banner and a QR code in the terminal, the login page opens in Firefox, and a notification with the link comes every 3 minutes. It waits 3 minutes here; if nobody logs in, the rest goes on and the login is asked again at the end of the run (30 minutes), with a red reminder plus a notification if it is still open. Already logged in: only the operator is set (TailRemote needs it). If the kernel was updated earlier in the run, `tun` cannot load: the step ends as `REBOOT` and continues after a reboot |
 | `opencode` | Installs the opencode CLI (it is also installed at the start of the script and by the installer, so the failure menu can use it) |
 
-Change the models in the `MODELS=` line at the top of `archpost.sh`. The repositories for `keybinds` and `mcconfig` are `KEYBIND_MENU_REPO` and `MC_CONFIG_REPO` in the same block.
+`MODELS=auto` at the top of `archpost.sh` picks the models by graphics memory; put a space-separated list of tags there (or in the `--ask` wizard) to choose your own. The repositories for `keybinds` and `mcconfig` are `KEYBIND_MENU_REPO` and `MC_CONFIG_REPO` in the same block.
 
 ## Notes
 
 - The network is checked before every post-install step. If it drops, the script tries to recover (restart NetworkManager, public DNS fallback) and falls back to the Wi-Fi menu.
 - Inside a VM whose own network uses `192.168.122.0/24` (the libvirt default), starting libvirt would hijack that subnet and cut the VM off. `archpost.sh` moves libvirt's default network (and docker0 if `172.17.0.0/16` is taken) to a free range first.
-- **UEFI only.** In a VM, use OVMF.
+- **UEFI only.** In a VM, use OVMF. 64-bit CPUs only (Arch has no 32-bit version; some early ION netbooks have a 32-bit Atom N270).
+- **Old or slow hardware:** Hyprland and the Caelestia shell need working OpenGL ES 3. On very old GPUs (ION and other pre-Kepler NVIDIA, nouveau) they run, but slowly; on under 4 GB RAM the heavy extras (Ollama, containers, VMs, Hype, gliff, 100 themes) start switched off in `archpost.sh` and FlightDeck uses its prebuilt package.
 - GRUB is installed with `--removable` by default (safe for VMs); turn that option off on a real multi-boot PC. os-prober adds other operating systems to the GRUB menu.
 - `qemu-guest-agent` has no `[Install]` section: udev starts it when the VM has the guest-agent channel, so the scripts do not try to enable it.
 - Arch's `ollama` / `ollama-rocm` 0.40.17-1 shipped a mismatched ROCm backend; if that is detected the scripts install `0.40.14-1` from the Arch Linux Archive and pin it in `IgnorePkg`. Unpin when a fixed build lands.

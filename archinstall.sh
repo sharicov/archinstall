@@ -1,21 +1,43 @@
 #!/usr/bin/env bash
 # ──────────────────────────────────────────────────────────────────────────────
-# Arch Linux TUI installer (btrfs + zstd + subvolumes, GRUB/UEFI)
-# Run from the Arch live ISO:
-#   bash <(curl -fsSL https://raw.githubusercontent.com/sharicov/archinstall/main/archinstall.sh)
-# Short form (is.gd/sharicov points at the raw URL above):
-#   bash <(curl -sL https://is.gd/sharicov)
-# Log: /tmp/archinstall.log
+# Arch Linux installer (btrfs + zstd + subvolumes, GRUB/UEFI). Menus are graphical when the hardware allows it
+# (a tiny Wayland kiosk, cage, with zenity windows), otherwise text menus (dialog). The install itself always runs on
+# the console. Run from the Arch live ISO:
+#   curl -L https://is.gd/sharicov | bash
+# (is.gd/sharicov points at https://raw.githubusercontent.com/sharicov/archinstall/main/archinstall.sh)
+# Text menus only:  ARCH_TUI=1 bash archinstall.sh        Log: /tmp/archinstall.log
 # ──────────────────────────────────────────────────────────────────────────────
 set -u
 LOG=/tmp/archinstall.log
+SELF_URL="https://raw.githubusercontent.com/sharicov/archinstall/main/archinstall.sh"
+SELF=/tmp/archinstall.sh
+
+# "curl ... | bash" feeds this script through bash's standard input: any command that reads input would eat the rest
+# of the script, and there is no file to restart from (the graphical menus run a second copy). So save a copy and run
+# that, with the keyboard as input. The same happens for "bash <(curl ...)".
+if [[ ! -f $0 || ! -t 0 ]] && [[ ${ARCHINSTALL_REEXEC:-0} != 1 ]]; then
+  if [[ -f $0 ]]; then cp -f "$0" "$SELF"; else curl -fsSL --retry 3 "$SELF_URL" -o "$SELF" || { echo "Could not save the installer to $SELF."; exit 1; }; fi
+  export ARCHINSTALL_REEXEC=1
+  exec bash "$SELF" "$@" </dev/tty
+fi
+[[ -f $0 ]] && SELF=$(readlink -f "$0")
+GUI_MENUS=0; [[ ${1:-} == --gui-menus ]] && GUI_MENUS=1   # internal: this copy runs inside the graphical session
+ANSWERS=/tmp/archinstall.answers GUI_QUIT=/tmp/archinstall.gui-quit
+RAM_MB=$(awk '/^MemTotal/{print int($2/1024)}' /proc/meminfo)
 
 [[ $EUID -eq 0 ]]          || { echo "Run as root (live ISO default)."; exit 1; }
 [[ -d /sys/firmware/efi ]] || { echo "UEFI boot required (set the VM to OVMF)."; exit 1; }
-ping -c1 -W3 archlinux.org &>/dev/null || { echo "No network. Fix it first (iwctl / dhcpcd)."; exit 1; }
+if (( ! GUI_MENUS )); then
+curl -fsI --max-time 10 https://archlinux.org >/dev/null 2>&1 || ping -c1 -W3 archlinux.org &>/dev/null \
+  || { echo "No network. Fix it first (iwctl / dhcpcd)."; exit 1; }
+# faster downloads for everything below (pacstrap uses this file too); the new system gets the same setting
+sed -i -E 's/^#?ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
+# an older ISO has an older keyring: new packages would fail their signature check (pacstrap included)
+pacman -Sy --needed --noconfirm archlinux-keyring >/dev/null 2>&1 || echo "warning: could not refresh archlinux-keyring"
 for t in dialog:dialog ntfsresize:ntfs-3g parted:parted sgdisk:gptfdisk; do
-  command -v "${t%%:*}" >/dev/null || pacman -Sy --noconfirm "${t##*:}"
+  command -v "${t%%:*}" >/dev/null || pacman -S --needed --noconfirm "${t##*:}"
 done
+fi
 
 # ══════════════════════════ EDIT YOUR DEFAULTS HERE ══════════════════════════
 # Format per line:  name|description|on/off
@@ -38,7 +60,7 @@ OLLAMA_PIN="0.40.14-1"
 # archpost.sh after the first boot, where you choose NVIDIA / Radeon / Intel or automatic detection.
 
 # Always installed by pacstrap (not selectable):
-BASE_PKGS="base linux linux-firmware btrfs-progs grub efibootmgr grub-btrfs inotify-tools pacman-contrib networkmanager iwd wpa_supplicant iw wireless_tools wireless-regdb dialog vim nano sudo git base-devel openssh os-prober ntfs-3g"
+BASE_PKGS="base linux linux-firmware zram-generator btrfs-progs grub efibootmgr grub-btrfs inotify-tools pacman-contrib networkmanager iwd wpa_supplicant iw wireless_tools wireless-regdb dialog vim nano sudo git base-devel openssh os-prober ntfs-3g"
 
 PKG_CATS=(vm gfx desktop mon game files netfs fs virt)
 declare -A CAT_TITLE=(
@@ -60,6 +82,7 @@ kitty|Kitty terminal|on
 firefox|Firefox|on
 greetd|Login manager|on
 greetd-tuigreet|TUI greeter for greetd|on
+zenity|Graphical dialogs (archpost.sh menus in the desktop)|on
 caelestia-cli|Caelestia CLI (AUR)|on'
 CAT_PKGS[mon]='nvtop|GPU top|on
 btop|btop|on
@@ -136,7 +159,14 @@ greetcfg|Write greetd config (tuigreet + Hyprland)|on
 groups|Add user to render,video,docker,libvirt|on
 ollamachown|Ollama: chown data dir + GPU access (render,video)|on
 opencode|Download opencode in the live environment (AI help during install)|on
-autoreboot|Reboot automatically when finished (15 s countdown)|on'
+autoreboot|Reboot automatically when finished (15 s countdown)|on
+defer|Faster install: VMs, Docker, gaming and big GUI tools install after the first login|on'
+# With the "defer" option these chosen packages are NOT installed before the reboot: archpost.sh installs them after
+# the first login (its "deferred" step, phase 2), enables their services and adds you to their groups. The install
+# before the reboot then only carries what the desktop needs, which makes it several minutes shorter.
+DEFER_PKGS="docker docker-compose qemu-full libvirt virt-manager dnsmasq edk2-ovmf swtpm python-playwright
+gamemode lib32-gamemode gamescope mangohud lib32-mangohud goverlay joystickwake umu-launcher
+mission-center glances btrfs-assistant gparted testdisk ddrescue duperemove downgrade"
 # ═════════════════════════════════════════════════════════════════════════════
 
 declare -A PSEL SSEL OSEL
@@ -144,6 +174,13 @@ init_sel() { local -n S=$2; local k d s; while IFS='|' read -r k d s; do [[ -n $
 for c in "${PKG_CATS[@]}"; do init_sel "${CAT_PKGS[$c]}" PSEL; done
 init_sel "$SVC_LIST" SSEL
 init_sel "$OPT_LIST" OSEL
+# Low RAM (under 4 GB, e.g. 1.5 GB netbooks): VMs, Docker, gaming and Ollama make no sense there, so they start
+# switched off (you can still tick them). The install adds zram plus a swap file, and archpost.sh limits parallel
+# compile jobs so AUR builds do not run out of memory.
+if (( RAM_MB < 4096 )); then
+  while IFS='|' read -r _k _d _s; do [[ -n $_k ]] && PSEL[$_k]=off; done <<<"${CAT_PKGS[virt]}"$'\n'"${CAT_PKGS[game]}"
+  for _k in docker libvirtd ollama; do SSEL[$_k]=off; done
+fi
 
 GiB=1073741824; MiB=1048576
 LIVE_DISK=""
@@ -155,33 +192,123 @@ USERNAME="" USERPASS="" ROOTPASS="" PASS_OK=0
 EFI_PART="" ROOT_PART="" SHRINK_ORIG="" LBL="" startB=0 P1="" P2="" SHRINK_START_B=0
 CH="arch-chroot /mnt"
 
-# ─────────────────────────────── TUI helpers ──────────────────────────────────
-dlg() { dialog "$@" 2>&1 >/dev/tty; }
+# ═══════════════════════════ menus: graphical or text ═══════════════════════════
+# One set of functions for every question. UI_GUI=1: zenity windows (needs a Wayland/X display); otherwise dialog in
+# the terminal. Every function returns 0 = OK and 1 = Back / Cancel / Esc, so each menu can go back to the one before.
+# Text mode keys in lists: Right arrow = select (menus) or toggle (check lists), Left arrow = Back.
+# Text fields keep their normal arrow keys. Graphical mode: Enter = select, Esc = Back, or the buttons.
+UI_GUI=${UI_GUI:-0}
+UI_KEYS="→ select   ← back"
+ui_dialogrc() {   # dialog's rc file: bindkey WIDGET CURSES_KEY DIALOG_KEY
+  export DIALOGRC=${TMPDIR:-/tmp}/archinstall-$EUID.dialogrc
+  cat > "$DIALOGRC" <<'RC'
+bindkey menubox   LEFT  CANCEL
+bindkey menu      LEFT  CANCEL
+bindkey menubox   RIGHT OK
+bindkey menu      RIGHT OK
+bindkey checklist LEFT  CANCEL
+bindkey checklist RIGHT TOGGLE
+bindkey radiolist LEFT  CANCEL
+bindkey radiolist RIGHT TOGGLE
+RC
+}
+ui_dialogrc
+_dlg() { dialog "$@" 2>&1 >/dev/tty; }
+_gtxt() {   # dialog text -> zenity text: no \Z colour codes, markup characters escaped
+  local t=$1
+  t=$(sed -E 's/\\Z[0-7bBuUrRn]//g' <<<"$t")
+  t=${t//&/&amp;}; t=${t//</&lt;}; t=${t//>/&gt;}
+  printf '%s' "$t"
+}
+_zen() { zenity "$@" 2>/dev/null; }
 
-pick() {  # pick "Title" "data" ARRAYNAME
+# ui_menu TITLE TEXT BACK_LABEL DEFAULT_TAG  tag item  tag item ...   -> prints the chosen tag
+ui_menu() {
+  local title=$1 text=$2 back=$3 def=$4 out; shift 4
+  if (( UI_GUI )); then
+    out=$(_zen --list --title="$title" --text="$(_gtxt "$text")" --ok-label="Select" --cancel-label="$back" \
+          --width=860 --height=560 --column=tag --column="Choice" --hide-column=1 --print-column=1 "$@") || return 1
+    out=${out%%|*}
+  else
+    out=$(_dlg --title "$title" --ok-label "Select" --cancel-label "$back" ${def:+--default-item "$def"} \
+          --menu "$text\n$UI_KEYS" 0 0 0 "$@") || return 1
+  fi
+  [[ -n $out ]] || return 1
+  printf '%s\n' "$out"
+}
+
+# ui_check TITLE TEXT BACK_LABEL  tag item on|off ...   -> prints the ticked tags, one per line
+ui_check() {
+  local title=$1 text=$2 back=$3 k d s; shift 3
+  if (( UI_GUI )); then
+    local -a rows=()
+    while (($#)); do k=$1 d=$2 s=$3; shift 3; rows+=("$([[ $s == on ]] && echo TRUE || echo FALSE)" "$k" "$d"); done
+    _zen --list --checklist --title="$title" --text="$(_gtxt "$text")" --ok-label="Done" --cancel-label="$back" \
+         --width=900 --height=620 --column="On" --column=tag --column="Item" --hide-column=2 --print-column=2 \
+         --separator=$'\n' "${rows[@]}" || return 1
+  else
+    _dlg --title "$title" --ok-label "Done" --cancel-label "$back" --separate-output \
+         --checklist "$text\nSPACE or → = toggle   ENTER = done   ← = back (changes dropped)" 0 0 0 "$@" || return 1
+  fi
+}
+
+# ui_yesno TITLE TEXT YES_LABEL NO_LABEL [defaultno] [timeout_s]   (0 = yes; 1 = no/back; 5 = timeout)
+ui_yesno() {
+  local title=$1 text=$2 yes=$3 no=$4 dno=${5:-} tmo=${6:-} rc
+  if (( UI_GUI )); then
+    _zen --question --title="$title" --text="$(_gtxt "$text")" --ok-label="$yes" --cancel-label="$no" \
+         --width=640 ${dno:+--default-cancel} ${tmo:+--timeout="$tmo"}; rc=$?
+  else
+    dialog --colors --title "$title" --yes-label "$yes" --no-label "$no" ${dno:+--defaultno} ${tmo:+--timeout "$tmo"} \
+           --yesno "$text" 0 0 >/dev/tty; rc=$?
+    (( rc == 255 )) && [[ -n $tmo ]] && rc=5    # dialog: 255 = Esc or timeout
+  fi
+  return $rc
+}
+
+ui_msg() {   # ui_msg TITLE TEXT
+  if (( UI_GUI )); then _zen --info --title="$1" --text="$(_gtxt "$2")" --width=600
+  else dialog --colors --title "$1" --msgbox "$2" 0 0 >/dev/tty; fi
+  return 0
+}
+
+ui_input() {   # ui_input TITLE TEXT DEFAULT [BACK_LABEL]   -> prints the text
+  if (( UI_GUI )); then
+    _zen --entry --title="$1" --text="$(_gtxt "$2")" --entry-text="$3" --ok-label="OK" --cancel-label="${4:-Back}" --width=600
+  else _dlg --title "$1" --ok-label "OK" --cancel-label "${4:-Back}" --inputbox "$2" 0 0 "$3"; fi
+}
+
+ui_secret() {   # ui_secret TITLE TEXT [BACK_LABEL]   -> prints the typed secret
+  if (( UI_GUI )); then
+    _zen --entry --hide-text --title="$1" --text="$(_gtxt "$2")" --ok-label="OK" --cancel-label="${3:-Back}" --width=600
+  else _dlg --title "$1" --ok-label "OK" --cancel-label "${3:-Back}" --insecure --passwordbox "$2" 0 0; fi
+}
+# ═══════════════════════════════════════════════════════════════════════════════
+
+msg() { ui_msg "Arch Linux installer" "$1"; }
+gib() { awk -v b="$1" 'BEGIN{printf "%.1f", b/1073741824}'; }
+align_up() { echo $(( ($1 + MiB - 1) / MiB * MiB )); }
+
+pick() {  # pick "Title" "data" ARRAYNAME: check list; Back keeps the old selection
   local title=$1 data=$2; local -n S=$3
   local -a args=(); local k d s out
   while IFS='|' read -r k d s; do [[ -n $k ]] && args+=("$k" "$d" "${S[$k]}"); done <<<"$data"
-  out=$(dlg --separate-output --title "$title" --checklist "SPACE = toggle   ENTER = confirm   ESC = back" 22 76 14 "${args[@]}") || return 0
+  out=$(ui_check "$title" "Tick what you want." "Back" "${args[@]}") || return 0
   while IFS='|' read -r k d s; do [[ -n $k ]] && S[$k]=off; done <<<"$data"
   while read -r k; do [[ -n $k ]] && S[$k]=on; done <<<"$out"
 }
 
 count_on() { local -n S=$1; local n=0 v; for v in "${S[@]}"; do [[ $v == on ]] && ((n++)); done; echo $n; }
 
-ask_pass() {  # sets REPLY_PASS
+ask_pass() {  # sets REPLY_PASS; 1 = Back
   local a b
   while true; do
-    a=$(dlg --insecure --title "Password" --passwordbox "$1" 9 60) || return 1
-    b=$(dlg --insecure --title "Password" --passwordbox "Repeat password" 9 60) || return 1
+    a=$(ui_secret "Password" "$1") || return 1
+    b=$(ui_secret "Password" "Repeat the password") || continue
     if [[ -n $a && $a == "$b" ]]; then REPLY_PASS=$a; return 0; fi
-    dialog --msgbox "Passwords are empty or do not match." 6 42 >/dev/tty
+    msg "The passwords are empty or do not match."
   done
 }
-
-msg() { dialog --msgbox "$1" 11 70 >/dev/tty; }
-gib() { awk -v b="$1" 'BEGIN{printf "%.1f", b/1073741824}'; }
-align_up() { echo $(( ($1 + MiB - 1) / MiB * MiB )); }
 
 # free blocks >= 64 MiB on a disk: "startB endB sizeB". Blank disk = one block. Non-GPT disks: none.
 free_regions() {
@@ -198,7 +325,7 @@ largest_free() { free_regions "$1" | sort -k3,3nr | head -1; }
 ask_size() {  # max default
   local v
   while true; do
-    v=$(dlg --title "Arch Linux size" --inputbox "Size of the Arch Linux (btrfs root) partition in GiB: 16 to $1.\nA 1 GiB EFI (FAT32) partition is added.\nWhatever remains stays free." 11 66 "$2") || return 1
+    v=$(ui_input "Arch Linux size" "Size of the Arch Linux (btrfs root) partition in GiB: 16 to $1.\nA 1 GiB EFI (FAT32) partition is added.\nWhatever remains stays free." "$2") || return 1
     if [[ $v =~ ^[0-9]+$ ]] && (( v >= 16 && v <= $1 )); then echo "$v"; return 0; fi
     msg "Enter a whole number between 16 and $1."
   done
@@ -248,14 +375,18 @@ pick_shrink() {  # disk
     items+=("${f[0]}" "${f[1]}  ${fs:-unknown}  $(lsblk -no LABEL "${f[0]}")")
   done < <(lsblk -lnpo NAME,SIZE,FSTYPE,TYPE "$d")
   (( ${#items[@]} )) || { msg "No partitions on $d."; return 1; }
-  name=$(dlg --title "Shrink which partition?" --cancel-label "Back" \
-    --menu "The freed space will sit right after this partition.\nSupported: NTFS, ext2/3/4, btrfs.\n(Shrinking several partitions would scatter the free space, and Arch needs one contiguous block.)" 20 76 8 "${items[@]}") || return 1
-  min=$(shrink_min "$name") || { msg "Cannot shrink $name: unsupported filesystem or it is not clean.\nFor Windows: shut down completely (no hibernation / Fast Startup), run chkdsk, then retry."; return 1; }
-  psize=$(blockdev --getsize64 "$name")
-  max=$(( (psize - min - 512 * MiB) / GiB - 2 ))
-  (( max >= 16 )) || { msg "$name can only free about $(( max + 2 )) GiB; Arch needs at least 18 GiB (16 + 1 EFI + 1 spare)."; return 1; }
-  sz=$(ask_size "$max" "$max") || return 1
-  dialog --defaultno --title "Confirm shrink plan" --yesno "$name will be shrunk by $((sz + 2)) GiB at install time\n(filesystem first, then partition). Nothing is changed until you start the installation.\n\nBack up important data first.\n\nUse this plan?" 12 70 >/dev/tty || return 1
+  while true; do
+    name=$(ui_menu "Shrink which partition?" "The freed space will sit right after this partition.\nSupported: NTFS, ext2/3/4, btrfs.\n(Shrinking several partitions would scatter the free space, and Arch needs one contiguous block.)" \
+      "Back" "" "${items[@]}") || return 1
+    min=$(shrink_min "$name") || { msg "Cannot shrink $name: unsupported filesystem or it is not clean.\nFor Windows: shut down completely (no hibernation / Fast Startup), run chkdsk, then retry."; continue; }
+    psize=$(blockdev --getsize64 "$name")
+    max=$(( (psize - min - 512 * MiB) / GiB - 2 ))
+    (( max >= 16 )) || { msg "$name can only free about $(( max + 2 )) GiB; Arch needs at least 18 GiB (16 + 1 EFI + 1 spare)."; continue; }
+    while true; do
+      sz=$(ask_size "$max" "$max") || continue 2
+      ui_yesno "Confirm shrink plan" "$name will be shrunk by $((sz + 2)) GiB at install time\n(filesystem first, then partition). Nothing is changed until you start the installation.\n\nBack up important data first.\n\nUse this plan?" "Use it" "Back" defaultno && break 2
+    done
+  done
   DISK=$d MODE=shrink ARCH_GIB=$sz SHRINK_PART=$name SHRINK_GIB=$((sz + 2))
 }
 
@@ -277,46 +408,56 @@ pick_parts() {  # disk
   [[ $(lsblk -dno PTTYPE "$d") == gpt ]] || { msg "Reusing partitions needs a GPT disk."; return 1; }
   part_items "$d"
   (( ${#PITEMS[@]} >= 4 )) || { msg "Need at least two partitions on $d (an EFI and a root partition)."; return 1; }
-  efi=$(dlg --title "1/2  EFI partition to reuse" --cancel-label "Back" \
-    --menu "Pick the EFI System Partition. Its CONTENT will be erased and re-formatted (FAT32)." 20 78 8 "${PITEMS[@]}") || return 1
-  part_items "$d" "$efi"
-  root=$(dlg --title "2/2  Root partition to reuse" --cancel-label "Back" \
-    --menu "Pick the partition that holds the old system. Its CONTENT will be erased and re-formatted (btrfs)." 20 78 8 "${PITEMS[@]}") || return 1
-  esz=$(blockdev --getsize64 "$efi"); rsz=$(blockdev --getsize64 "$root")
-  (( esz >= 100 * MiB )) || { msg "$efi is only $(( esz / MiB )) MiB; an EFI partition needs at least 100 MiB."; return 1; }
-  (( rsz >= 16 * GiB )) || { msg "$root is only $(gib "$rsz") GiB; need at least 16 GiB."; return 1; }
-  dialog --colors --defaultno --title "\Z1WARNING: DATA LOSS\Zn" --yesno "The content of these two partitions will be PERMANENTLY ERASED when you start the installation:\n\n$(lsblk -no NAME,SIZE,FSTYPE,LABEL "$efi" "$root")\n\nOther partitions are not touched.\nIf this EFI partition is shared with another OS (e.g. Windows), its boot files are erased too.\n\nUse these partitions?" 18 74 >/dev/tty || return 1
+  while true; do
+    part_items "$d"
+    efi=$(ui_menu "1/2  EFI partition to reuse" "Pick the EFI System Partition. Its CONTENT will be erased and re-formatted (FAT32)." \
+      "Back" "" "${PITEMS[@]}") || return 1
+    esz=$(blockdev --getsize64 "$efi")
+    (( esz >= 100 * MiB )) || { msg "$efi is only $(( esz / MiB )) MiB; an EFI partition needs at least 100 MiB."; continue; }
+    while true; do
+      part_items "$d" "$efi"
+      root=$(ui_menu "2/2  Root partition to reuse" "Pick the partition that holds the old system. Its CONTENT will be erased and re-formatted (btrfs)." \
+        "Back" "" "${PITEMS[@]}") || continue 2
+      rsz=$(blockdev --getsize64 "$root")
+      (( rsz >= 16 * GiB )) || { msg "$root is only $(gib "$rsz") GiB; need at least 16 GiB."; continue; }
+      ui_yesno "WARNING: DATA LOSS" "The content of these two partitions will be PERMANENTLY ERASED when you start the installation:\n\n$(lsblk -no NAME,SIZE,FSTYPE,LABEL "$efi" "$root")\n\nOther partitions are not touched.\nIf this EFI partition is shared with another OS (e.g. Windows), its boot files are erased too.\n\nUse these partitions?" "Erase them" "Back" defaultno && break 2
+    done
+  done
   DISK=$d MODE=parts EFI_PART=$efi ROOT_PART=$root ARCH_GIB=$(( rsz / GiB )) SHRINK_PART="" SHRINK_GIB=0
 }
 
 pick_wipe() {  # disk
   local d=$1 dsize max size
-  dialog --colors --defaultno --title "\Z1WARNING: DATA LOSS\Zn" --yesno "\Z1\ZbALL DATA ON $d WILL BE PERMANENTLY ERASED\Zn when you start the installation.\n\n$(lsblk -no NAME,SIZE,FSTYPE,LABEL "$d" | head -12)\n\nChoose this option?" 20 72 >/dev/tty || return 1
   dsize=$(blockdev --getsize64 "$d")
   max=$(( dsize / GiB - 2 ))
   (( max >= 16 )) || { msg "$d is too small (need at least 18 GiB)."; return 1; }
-  size=$(ask_size "$max" "$max") || return 1
+  while true; do
+    ui_yesno "WARNING: DATA LOSS" "\Z1\ZbALL DATA ON $d WILL BE PERMANENTLY ERASED\Zn when you start the installation.\n\n$(lsblk -no NAME,SIZE,FSTYPE,LABEL "$d" | head -12)\n\nChoose this option?" "Erase it" "Back" defaultno || return 1
+    size=$(ask_size "$max" "$max") && break
+  done
   DISK=$d MODE=wipe ARCH_GIB=$size SHRINK_PART="" SHRINK_GIB=0
 }
 
-choose_mode() {  # disk
+choose_mode() {  # disk; 0 = a plan was set, 1 = Back
   local d=$1 reg largest m
   reg=$(largest_free "$d"); largest=${reg##* }
-  m=$(dlg --no-collapse --title "Install target: $d" --cancel-label "Back" --menu "$(lsblk -o NAME,SIZE,FSTYPE,LABEL "$d")
+  while true; do
+  m=$(ui_menu "Install target: $d" "$(lsblk -o NAME,SIZE,FSTYPE,LABEL "$d")
 
 Largest free block: $( [[ -n $reg ]] && echo "$(gib "$largest") GiB" || echo none )
 
-Nothing is changed until you start the installation." 28 84 4 \
+Nothing is changed until you start the installation." "Back" "${m:-}" \
     free   "1. Use free space (existing partitions untouched)" \
     shrink "2. Shrink one partition to make room" \
     parts  "3. Wipe partitions: reuse an existing EFI + root (e.g. old Linux)" \
-    wipe   "4. ERASE the whole disk") || return 0
+    wipe   "4. ERASE the whole disk") || return 1
   case $m in
-    free)   pick_free "$d"   || true ;;
-    shrink) pick_shrink "$d" || true ;;
-    parts)  pick_parts "$d"  || true ;;
-    wipe)   pick_wipe "$d"   || true ;;
+    free)   pick_free "$d"   && return 0 ;;
+    shrink) pick_shrink "$d" && return 0 ;;
+    parts)  pick_parts "$d"  && return 0 ;;
+    wipe)   pick_wipe "$d"   && return 0 ;;
   esac
+  done
 }
 
 choose_disk() {
@@ -327,9 +468,11 @@ choose_disk() {
     items+=("$n" "$s  ${m:-disk}  [${pt:-no table}]  free: $( [[ -n $fr ]] && echo "$(gib "$fr") GiB" || echo none )")
   done < <(lsblk -dpno NAME,SIZE,MODEL -e7,11)
   (( ${#items[@]} )) || { msg "No installable disks found."; return 0; }
-  local d
-  d=$(dlg --title "Select disk" --cancel-label "Back" --menu "Disk, size, model, partition table, largest free block.\n(The live USB is hidden.)" 20 92 8 "${items[@]}") || return 0
-  choose_mode "$d"
+  local d=""
+  while true; do
+    d=$(ui_menu "Select disk" "Disk, size, model, partition table, largest free block.\n(The live USB is hidden.)" "Back" "${d:-${DISK:-}}" "${items[@]}") || return 0
+    choose_mode "$d" && return 0
+  done
 }
 
 disk_plan() {
@@ -343,25 +486,45 @@ disk_plan() {
 }
 
 edit_system() {
-  local out; local -a f
-  out=$(dlg --title "System" --form "Edit values, TAB/arrows to move, ENTER on OK" 12 66 3 \
-    "Hostname:" 1 1 "$HOST_NAME" 1 14 32 0 \
-    "Timezone:" 2 1 "$TZ_NAME"   2 14 32 0 \
-    "Locale:"   3 1 "$LOCALE"    3 14 32 0) || return 0
-  mapfile -t f <<<"$out"
-  [[ ${f[0]} =~ ^[a-zA-Z0-9-]+$ ]]       && HOST_NAME=${f[0]} || dialog --msgbox "Invalid hostname, kept old." 6 40 >/dev/tty
-  [[ -e /usr/share/zoneinfo/${f[1]} ]]   && TZ_NAME=${f[1]}   || dialog --msgbox "Unknown timezone (use Region/City), kept old." 6 50 >/dev/tty
-  grep -q "^#\?${f[2]} UTF-8" /etc/locale.gen && LOCALE=${f[2]} || dialog --msgbox "Unknown locale, kept old." 6 40 >/dev/tty
+  local h=$HOST_NAME t=$TZ_NAME l=$LOCALE out err stage=1; local -a f
+  while true; do
+    if (( ! UI_GUI )); then
+      out=$(_dlg --ok-label "OK" --cancel-label "Back" --title "System" --form "Edit values, TAB / up / down to move, ENTER = OK" 12 66 3 \
+        "Hostname:" 1 1 "$h" 1 14 32 0 \
+        "Timezone:" 2 1 "$t" 2 14 32 0 \
+        "Locale:"   3 1 "$l" 3 14 32 0) || return 0
+      mapfile -t f <<<"$out"; h=${f[0]:-} t=${f[1]:-} l=${f[2]:-}
+    else
+      case $stage in
+        1) h=$(ui_input "System 1/3" "Hostname:" "$h") || return 0; stage=2; continue ;;
+        2) t=$(ui_input "System 2/3" "Timezone (Region/City, e.g. Europe/Berlin):" "$t") || { stage=1; continue; }; stage=3; continue ;;
+        3) l=$(ui_input "System 3/3" "Locale (e.g. en_US.UTF-8):" "$l") || { stage=2; continue; } ;;
+      esac
+    fi
+    err=""
+    [[ $h =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,62})$ ]] || err+="Invalid hostname (letters, digits, -).\n"
+    [[ -f /usr/share/zoneinfo/$t && $t != *..* ]] || err+="Unknown timezone (use Region/City, e.g. Europe/Berlin).\n"
+    grep -q "^#\?${l//./\\.} UTF-8" /etc/locale.gen || err+="Unknown locale (e.g. en_US.UTF-8).\n"
+    [[ -z $err ]] && { HOST_NAME=$h TZ_NAME=$t LOCALE=$l; return 0; }
+    msg "$err"; stage=1
+  done
 }
 
 edit_user() {
-  local u
-  u=$(dlg --title "User" --inputbox "Username (lowercase):" 8 50 "$USERNAME") || return 0
-  [[ $u =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { dialog --msgbox "Invalid username." 6 30 >/dev/tty; return 0; }
-  ask_pass "Password for $u" || return 0; USERPASS=$REPLY_PASS
-  if dialog --yesno "Use the same password for root?" 6 44 >/dev/tty; then ROOTPASS=$USERPASS
-  else ask_pass "Root password" || return 0; ROOTPASS=$REPLY_PASS; fi
-  USERNAME=$u; PASS_OK=1
+  local u=$USERNAME up r stage=1
+  while true; do
+    case $stage in
+      1) u=$(ui_input "User" "Username (lowercase):" "$u") || return 0
+         if [[ $u =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then stage=2; else msg "Invalid username (lowercase letters, digits, _ and -)."; fi ;;
+      2) ask_pass "Password for $u" && { up=$REPLY_PASS; stage=3; } || stage=1 ;;
+      3) r=$(ui_menu "Root password" "Root account password:" "Back" "" \
+             same "Same as $u's password" separate "A separate root password") || { stage=2; continue; }
+         if [[ $r == same ]]; then ROOTPASS=$up; break; fi
+         stage=4 ;;
+      4) ask_pass "Root password" && { ROOTPASS=$REPLY_PASS; break; } || stage=3 ;;
+    esac
+  done
+  USERNAME=$u USERPASS=$up PASS_OK=1
 }
 
 menu_packages() {
@@ -373,7 +536,7 @@ menu_packages() {
       while IFS='|' read -r k d s; do [[ -n $k ]] || continue; ((tot++)); [[ ${PSEL[$k]} == on ]] && ((n++)); done <<<"${CAT_PKGS[$c]}"
       items+=("$c" "${CAT_TITLE[$c]}  ($n/$tot)")
     done
-    sel=$(dlg --title "Packages" --default-item "$sel" --cancel-label "Back" --menu "Pick a category:" 20 64 12 "${items[@]}") || return 0
+    sel=$(ui_menu "Packages" "Pick a category:" "Back" "$sel" "${items[@]}") || return 0
     pick "${CAT_TITLE[$sel]}" "${CAT_PKGS[$sel]}" PSEL
   done
 }
@@ -381,15 +544,16 @@ menu_packages() {
 main_menu() {
   local sel=disk
   while true; do
-    sel=$(dlg --title "Arch Linux Installer" --default-item "$sel" --cancel-label "Quit" \
-      --menu "Go through each entry, then choose Install." 20 100 8 \
+    sel=$(ui_menu "Arch Linux Installer" "Go through each entry, then choose Install." "Quit" "$sel" \
       disk "1. Disk/space : $(disk_plan)" \
       sys  "2. System     : $HOST_NAME | $TZ_NAME | $LOCALE" \
       user "3. User       : ${USERNAME:-<not set>}" \
       pkgs "4. Packages   : $(count_on PSEL) selected" \
       svcs "5. Services   : $(count_on SSEL) to enable" \
       opts "6. Options    : $(count_on OSEL) active" \
-      go   ">> Review and INSTALL") || { dialog --yesno "Quit the installer?" 6 30 >/dev/tty && exit 0; continue; }
+      go   ">> Review and INSTALL") || {
+        if ui_yesno "Quit" "Quit the installer?" "Quit" "Back" defaultno; then (( UI_GUI )) && : > "$GUI_QUIT"; exit 0; fi
+        sel=disk; continue; }
     case $sel in
       disk) choose_disk ;;
       sys)  edit_system ;;
@@ -409,42 +573,45 @@ parts_line() {
 
 review() {
   [[ -n $DISK && -n $MODE ]]          || { msg "Choose a disk and an install mode first (entry 1)."; return 1; }
-  [[ -n $USERNAME && $PASS_OK == 1 ]] || { msg "Set a username and password first."; return 1; }
-  if [[ ${PSEL[caelestia-cli]:-off} == on && ${OSEL[yay]} != on ]]; then
-    OSEL[yay]=on; msg "caelestia-cli is an AUR package, so the yay option was switched on."
+  [[ -n $USERNAME && $PASS_OK == 1 ]] || { msg "Set a username and password first (entry 3)."; return 1; }
+  if [[ ${OSEL[yay]} != on ]]; then
+    local k aur=""
+    for k in "${!PSEL[@]}"; do [[ ${PSEL[$k]} == on ]] && ! pacman -Si "$k" &>/dev/null && aur+=" $k"; done
+    [[ -z $aur ]] || { OSEL[yay]=on; msg "These packages come from the AUR, so the yay option was switched on:\n$aur"; }
   fi
-  dialog --title "Summary" --yesno "Target:   $(disk_plan)
+  ui_yesno "Summary" "Target:   $(disk_plan)
 Host:     $HOST_NAME   TZ: $TZ_NAME   Locale: $LOCALE
 User:     $USERNAME
 Packages: $(count_on PSEL)   Services: $(count_on SSEL)   Options: $(count_on OSEL)
+$( [[ ${OSEL[defer]} == on ]] && echo "After the first login: VMs, Docker, gaming, big GUI tools (option defer)" )
 
 $(parts_line)
-Subvolumes: @ @home @log @snapshots @pkg @docker @ollama @libvirt
+Subvolumes: @ @home @log @snapshots @pkg @docker @ollama @libvirt$( (( RAM_MB < 4096 )) && echo " @swap (swap file: low RAM)" )
 
-Continue?" 17 70 >/dev/tty || return 1
+Continue?" "Continue" "Back" || return 1
   case $MODE in
     parts)
-      dialog --colors --defaultno --title "\Z1WARNING: DATA LOSS\Zn" --yesno "\Z1\ZbThe content of $EFI_PART and $ROOT_PART will be PERMANENTLY ERASED.\Zn
+      ui_yesno "WARNING: DATA LOSS" "\Z1\ZbThe content of $EFI_PART and $ROOT_PART will be PERMANENTLY ERASED.\Zn
 
 Other partitions on $DISK are not touched. Arch Linux is installed into these two partitions.
 
-Erase them and install?" 14 72 >/dev/tty ;;
+Erase them and install?" "Erase and install" "Back" defaultno ;;
     wipe)
-      dialog --colors --defaultno --title "\Z1WARNING: DATA LOSS\Zn" --yesno "\Z1\ZbALL DATA ON $DISK WILL BE PERMANENTLY ERASED.\Zn
+      ui_yesno "WARNING: DATA LOSS" "\Z1\ZbALL DATA ON $DISK WILL BE PERMANENTLY ERASED.\Zn
 
 $(lsblk -no NAME,SIZE,FSTYPE,LABEL "$DISK" | head -12)
 
-Erase the disk and install Arch Linux?" 20 72 >/dev/tty ;;
+Erase the disk and install Arch Linux?" "Erase and install" "Back" defaultno ;;
     shrink)
-      dialog --colors --defaultno --title "\Z3WARNING: RESIZING A PARTITION\Zn" --yesno "$SHRINK_PART will be shrunk by $SHRINK_GIB GiB (filesystem, then partition table), then Arch is installed in the freed space.
+      ui_yesno "WARNING: RESIZING A PARTITION" "$SHRINK_PART will be shrunk by $SHRINK_GIB GiB (filesystem, then partition table), then Arch is installed in the freed space.
 
 Resizing can destroy data if it is interrupted. Make sure you have a backup.
 
-Proceed?" 14 72 >/dev/tty ;;
+Proceed?" "Shrink and install" "Back" defaultno ;;
     free)
-      dialog --defaultno --title "Partition table change" --yesno "Two new partitions will be added to the free space on $DISK. Existing partitions are not modified.
+      ui_yesno "Partition table change" "Two new partitions will be added to the free space on $DISK. Existing partitions are not modified.
 
-Proceed?" 10 72 >/dev/tty ;;
+Proceed?" "Install" "Back" defaultno ;;
   esac
 }
 
@@ -630,6 +797,9 @@ mount_target() {  # idempotent: (re)mounts the new system under /mnt
            var/lib/docker:@docker var/lib/ollama:@ollama var/lib/libvirt:@libvirt; do
     mount --mkdir -o "$MNT_OPTS,subvol=${m#*:}" "$P2" "/mnt/${m%%:*}"
   done
+  if [[ $(btrfs subvolume list /mnt 2>/dev/null) == *" path @swap"* ]]; then
+    mountpoint -q /mnt/swap || mount --mkdir -o "noatime,subvol=@swap" "$P2" /mnt/swap
+  fi
   mount --mkdir "$P1" /mnt/boot/efi
 }
 
@@ -651,8 +821,69 @@ fetch_post() {
   return 1
 }
 
+# ── work that needs no answers: runs in the background while you go through the menus ──
+PREP_LOG=/tmp/archinstall-prep.log PREP_PID=""
+prep_bg() {
+  local i
+  {
+    echo "== $(date '+%T') preparation started"
+    # keep the fastest mirrors (the ISO's own reflector run sorts by age, not speed)
+    for i in $(seq 1 60); do systemctl is-active --quiet reflector.service || break; sleep 1; done
+    if command -v reflector >/dev/null; then
+      if timeout 90 reflector --protocol https --age 12 --latest 30 --fastest 10 --sort rate --download-timeout 4 \
+           --save /tmp/mirrorlist.fast && grep -q '^Server' /tmp/mirrorlist.fast; then
+        cp /tmp/mirrorlist.fast /etc/pacman.d/mirrorlist; echo "fastest mirrors: $(grep -c '^Server' /etc/pacman.d/mirrorlist)"
+      else echo "mirror ranking failed: keeping the ISO's list"; fi
+    fi
+    install_opencode || echo "opencode could not be installed now (retried in stage 1)"
+    fetch_post || true
+    echo "== $(date '+%T') preparation done"
+  } >>"$PREP_LOG" 2>&1 </dev/null
+}
+
+# ── graphical menus: a minimal Wayland kiosk (cage) running zenity, when the hardware allows it ──
+gui_possible() {
+  [[ ${ARCH_TUI:-0} == 1 ]] && return 1                       # forced text menus
+  [[ -z ${SSH_CONNECTION:-} ]] || return 1                      # over SSH the menus belong in your SSH window
+  [[ $(tty 2>/dev/null) =~ ^/dev/tty[0-9]+$ ]] || return 1      # only on the machine's own console
+  compgen -G '/dev/dri/card*' >/dev/null || return 1           # a display driver with KMS
+  (( RAM_MB >= 3500 )) || return 1                              # the live system runs from RAM: ~400 MB more for this
+  return 0
+}
+gui_bootstrap() {   # installs cage + zenity into the live system; 1 = use text menus
+  local log=/tmp/archinstall-gui.log
+  gui_possible || return 1
+  echo "Preparing graphical menus (cage + zenity, about 100 MB; text menus if this fails) ..."
+  mount -o remount,size=$(( RAM_MB / 2 ))M /run/archiso/cowspace 2>/dev/null || true
+  for _ in $(seq 1 60); do systemctl is-active --quiet reflector.service || break; sleep 1; done
+  timeout 240 pacman -S --needed --noconfirm cage zenity ttf-dejavu >>"$log" 2>&1 || { echo "   could not install them: text menus."; return 1; }
+  zenity --version >>"$log" 2>&1 || { echo "   zenity does not start on this ISO: text menus."; return 1; }
+  return 0
+}
+gui_menus() {   # runs the menus in cage; 0 = answers saved, 1 = use text menus (quitting there exits)
+  local r
+  rm -f "$ANSWERS" "$GUI_QUIT"
+  for r in "" pixman; do      # GPU renderer first, then software rendering (old or unsupported graphics)
+    WLR_RENDERER=$r WLR_RENDERER_ALLOW_SOFTWARE=1 cage -ds -- bash "$SELF" --gui-menus >>/tmp/archinstall-gui.log 2>&1 </dev/tty
+    [[ -f $GUI_QUIT ]] && { clear; echo "Installer closed."; exit 0; }
+    [[ -s $ANSWERS ]] && return 0
+  done
+  echo "The graphical menus did not start (see /tmp/archinstall-gui.log): text menus."
+  return 1
+}
+save_answers() {   # the menu results, for the console process that runs the install (root-only file)
+  ( umask 077; declare -p PSEL SSEL OSEL DISK MODE ARCH_GIB SHRINK_PART SHRINK_GIB EFI_PART ROOT_PART \
+      HOST_NAME TZ_NAME LOCALE USERNAME USERPASS ROOTPASS PASS_OK > "$ANSWERS" )
+}
+
 # ───────────────────────────────── stages ─────────────────────────────────────
 st_live() {
+  local i
+  if [[ -n ${PREP_PID:-} ]] && kill -0 "$PREP_PID" 2>/dev/null; then
+    echo "Waiting for the background preparation (mirror ranking, opencode, archpost.sh) ..."
+    for i in $(seq 1 180); do kill -0 "$PREP_PID" 2>/dev/null || break; sleep 1; done
+  fi
+  [[ -s $PREP_LOG ]] && { echo "--- background preparation:"; tail -n 8 "$PREP_LOG"; echo "---"; }
   echo "Installer tools are ready (dialog, ntfs-3g, parted, gptfdisk)."
   timedatectl set-ntp true 2>/dev/null || true
   if [[ ${OSEL[opencode]} == on ]]; then
@@ -729,9 +960,16 @@ st_fs() {
   mkfs.btrfs -f -L arch "$P2"
   mount "$P2" /mnt
   for s in @ @home @log @snapshots @pkg @docker @ollama @libvirt; do btrfs subvolume create /mnt/$s; done
+  (( RAM_MB < 4096 )) && btrfs subvolume create /mnt/@swap
   umount /mnt
   mount_target
   chattr +C /mnt/var/lib/libvirt
+  if (( RAM_MB < 4096 )); then
+    # low RAM: a swap file next to zram, so big package builds and a busy desktop do not get killed (2x RAM, 2..8 GiB)
+    local gb=$(( RAM_MB * 2 / 1024 )); (( gb < 2 )) && gb=2; (( gb > 8 )) && gb=8
+    [[ -f /mnt/swap/swapfile ]] || btrfs filesystem mkswapfile --size "${gb}g" /mnt/swap/swapfile
+    swapon /mnt/swap/swapfile   # active now: genfstab writes it into the new fstab
+  fi
 }
 
 st_base() {
@@ -739,6 +977,22 @@ st_base() {
   echo "pacstrap: base system + $BASE_PKGS"
   pacstrap -K /mnt $BASE_PKGS
   genfstab -U /mnt > /mnt/etc/fstab
+}
+
+write_makepkg_speed() {   # write_makepkg_speed ROOT: AUR builds use every core the RAM allows, no LTO, no compression
+  mkdir -p "$1/etc/makepkg.conf.d"
+  cat > "$1/etc/makepkg.conf.d/zz-archinstall-speed.conf" <<'MK'
+# archinstall: faster AUR builds (sourced by makepkg after /etc/makepkg.conf)
+# one compile job per core, but at most one per 1.5 GB of RAM: C++ builds (quickshell, Qt) run out of memory otherwise
+_ram_mb=$(awk '/^MemTotal/{print int($2/1024)}' /proc/meminfo)
+_jobs=$(( _ram_mb / 1536 )); (( _jobs < 1 )) && _jobs=1; (( _jobs > $(nproc) )) && _jobs=$(nproc)
+MAKEFLAGS="--jobs=$_jobs"
+export CMAKE_BUILD_PARALLEL_LEVEL=$_jobs CARGO_BUILD_JOBS=$_jobs
+unset _ram_mb _jobs
+OPTIONS=("${OPTIONS[@]/#lto/!lto}")        # link-time optimisation doubles build times
+OPTIONS=("${OPTIONS[@]/#debug/!debug}")    # no -debug split packages
+PKGEXT='.pkg.tar'                          # do not compress packages built here (they are installed right away)
+MK
 }
 
 st_config() {
@@ -761,7 +1015,10 @@ st_config() {
   fi
   # no *-debug split packages: they pin exact versions and block later AUR package swaps
   sed -i -E '/^OPTIONS=/ s/(^|[ (])!?debug/\1!debug/' /mnt/etc/makepkg.conf
-  $CH pacman -Syu --noconfirm
+  sed -i -E 's/^#?ParallelDownloads.*/ParallelDownloads = 10/' /mnt/etc/pacman.conf
+  write_makepkg_speed /mnt
+  # zram: compressed swap in RAM (half the RAM, at most 8 GB); a swap file is added on low-RAM machines (st_fs)
+  printf '[zram0]\nzram-size = min(ram / 2, 8192)\ncompression-algorithm = zstd\n' > /mnt/etc/systemd/zram-generator.conf
 
   # temporary passwordless sudo for the unattended AUR builds and the unattended first-login post-install;
   # archpost.sh removes it when it finishes (or is cancelled)
@@ -791,10 +1048,22 @@ st_aur() {
   $CH runuser -l "$USERNAME" -c 'cd ~ && rm -rf yay-bin && git clone https://aur.archlinux.org/yay-bin.git && cd yay-bin && makepkg -si --noconfirm && cd .. && rm -rf yay-bin'
 }
 
+deferred_list() {   # chosen packages that archpost.sh installs after the first login
+  local k
+  [[ ${OSEL[defer]} == on ]] || return 0
+  for k in "${!PSEL[@]}"; do [[ ${PSEL[$k]} == on && " ${DEFER_PKGS//$'\n'/ } " == *" $k "* ]] && echo "$k"; done
+  return 0
+}
+
 st_packages() {
   local k; local -a pk=()
   mount_target
-  for k in "${!PSEL[@]}"; do [[ ${PSEL[$k]} == on ]] && pk+=("$k"); done
+  for k in "${!PSEL[@]}"; do
+    [[ ${PSEL[$k]} == on ]] || continue
+    if [[ ${OSEL[defer]} == on && " ${DEFER_PKGS//$'\n'/ } " == *" $k "* ]]; then continue; fi   # after the first login
+    pk+=("$k")
+  done
+  [[ ${OSEL[defer]} == on ]] && echo "Deferred to after the first login (archpost.sh): $(deferred_list | tr '\n' ' ')"
 
   # Audio stack first, with pipewire-jack named explicitly. Otherwise a package such as qemu-full pulls in
   # jack2 (the default provider under --noconfirm), which conflicts with pipewire-jack and aborts the
@@ -953,6 +1222,7 @@ HOOK
       for k in "${!SSEL[@]}"; do [[ ${SSEL[$k]} == on ]] && echo "svc=$k"; done
       for k in "${!PSEL[@]}"; do [[ ${PSEL[$k]} == on ]] && echo "pkg=$k"; done
       for k in "${!OSEL[@]}"; do [[ ${OSEL[$k]} == on ]] && echo "opt=$k"; done
+      deferred_list | sed 's/^/defer=/' 
     } | sort > "$home/.local/state/archinstall.choices"
     $CH chown -R "$USERNAME:$USERNAME" "/home/$USERNAME/.local" "/home/$USERNAME/.config" "/home/$USERNAME/.bashrc"
   else
@@ -985,7 +1255,17 @@ run_install() {
 }
 
 # ───────────────────────────────── main ───────────────────────────────────────
-main_menu
+if (( GUI_MENUS )); then        # this copy runs inside cage: menus only, then hand the answers over
+  UI_GUI=1; export GDK_BACKEND=wayland
+  main_menu; save_answers; exit 0
+fi
+GUI_OK=0; gui_bootstrap && GUI_OK=1
+prep_bg & PREP_PID=$!
+if (( GUI_OK )) && gui_menus; then
+  source "$ANSWERS"; rm -f "$ANSWERS"
+else
+  main_menu
+fi
 run_install
 rc=$?
 if (( rc == 0 )); then

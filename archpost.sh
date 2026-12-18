@@ -9,14 +9,23 @@
 # Run with  --ask  to get the menus back.
 # If a step fails you get a menu: shell / opencode to fix it, then retry, skip or abort.
 # Network: checked before every step; if it is down the script tries to recover, then shows a Wi-Fi menu.
-# First login: started automatically by the installer (--firstrun): 30 s countdown (Enter = now, c = cancel)
+# First login: started automatically by the installer (--firstrun): 30 s countdown (Start now / Cancel)
 # when online, otherwise the Wi-Fi menu first.
 # Resumable: finished steps are remembered in ~/.local/state/archpost.done.
-# Two phases: phase 1 = what you need to start working (drivers, Caelestia shell, shortcut manager, Bluetooth, Firefox,
-# LibreOffice); it ends with your desktop ready. Phase 2 = everything with a long download or build (Tailscale, TRex, Signed,
-# FlightDeck, gliff, Hype, themes, containers, Ollama and its models) and continues in the background while you work: log
-# ~/.local/state/archpost/phase2.log, progress with --status, a desktop notification when it is done or a step failed.
-#   --phase 1|2        run only one phase       --no-background   run phase 2 right after phase 1, in this terminal
+# Menus: graphical windows (zenity) inside the desktop, text menus (dialog) otherwise; ARCH_TUI=1 forces text menus.
+# Every menu has Back. Text menus: Right arrow = select / toggle, Left arrow = Back.
+# Two phases: phase 1 = a usable desktop as fast as possible (graphics drivers, Caelestia shell, shortcut menu,
+# Bluetooth, Firefox, LibreOffice, Tailscale + TailRemote). Phase 2 = everything else (packages archinstall deferred,
+# TRex, Signed, FlightDeck, gliff, Hype, themes, containers, Ollama and models sized for your graphics memory).
+# The Tailscale login and TailRemote's HTTPS check never hold anything up: what is still open waits for you at the end.
+# Speed: repo packages of coming steps download in the background while Caelestia builds; AUR builds use all cores the
+# RAM allows (/etc/makepkg.conf.d/zz-archinstall-speed.conf). Low RAM (under 4 GB): heavy extras start switched off.
+# Old graphics: NVIDIA Kepler and older (ION, GT/GTX 2xx-7xx, 560M) use nouveau; Maxwell/Pascal (750-10xx, 860M
+# GM107) the 580xx driver; AMD without ROCm (older than Vega) uses Vulkan for Ollama.
+# Background phase 2: log ~/.local/state/archpost/phase2.log, progress with --status, a notification when it is done.
+#   --phase 1|2        run only one phase
+#   Phase 2 runs in this terminal right after phase 1 (default), or in the background: you are asked at the start
+#   (10 s, no answer = this terminal).   --fg / --no-background = this terminal, --bg = background, no question
 #   --status           show how phase 2 is doing    --attach   watch it live in its screen session (detach: Ctrl-A D)
 # Hyprland notifications (hyprctl notify and notify-send) tell you when the script waits for your input: a dialog, the
 # failure menu, the sudo password, the Tailscale login; again every 3 minutes until you answer.
@@ -31,17 +40,24 @@
 # (caelestia-shell is replaced by caelestia-shell-plugins-git and the new shell is loaded at once).
 # ──────────────────────────────────────────────────────────────────────────────
 set -u
-AUTO=1 FIRSTRUN=0 MODE_FORCE="" YES=0 UPDATE=0 PHASE=both BG=1 BACKGROUND=0 PLAN_FILE="" STATUS=0 REPORT=0 ATTACH=0 FAIL_WAIT=""
+AUTO=1 FIRSTRUN=0 MODE_FORCE="" YES=0 UPDATE=0 PHASE=both BG="" BACKGROUND=0 PLAN_FILE="" STATUS=0 REPORT=0 ATTACH=0 FAIL_WAIT=""
 while (($#)); do case $1 in
   --ask) AUTO=0 ;; --firstrun) FIRSTRUN=1 ;; --fresh) MODE_FORCE=fresh ;; --existing) MODE_FORCE=existing ;;
   --yes) YES=1 ;; --update) UPDATE=1 ;;
   --phase) PHASE=${2:-}; shift ;; --phase=*) PHASE=${1#*=} ;;
-  --no-background) BG=0 ;; --background) BACKGROUND=1 ;; --plan) PLAN_FILE=${2:-}; shift ;; --status) STATUS=1 ;; --report) REPORT=1 ;; --attach) ATTACH=1 ;;
+  --no-background|--fg) BG=0 ;; --bg) BG=1 ;; --background) BACKGROUND=1 ;; --plan) PLAN_FILE=${2:-}; shift ;; --status) STATUS=1 ;; --report) REPORT=1 ;; --attach) ATTACH=1 ;;
   -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
 esac; shift; done
 [[ $PHASE == 1 || $PHASE == 2 || $PHASE == both ]] || { echo "--phase takes 1 or 2."; exit 1; }
 chmod +x "$0" 2>/dev/null || true
 SELF=$(readlink -f "$0")
+# how to run this script again, used in every hint: its real path (with ~ for your home), so the hint works from any
+# folder. Started from a pipe (bash <(curl ...)) there is no file: then the copy the installer put in your home.
+if [[ -f $SELF ]]; then
+  case $SELF in "$HOME"/*) SELF_CMD="bash ~/$(printf '%q' "${SELF#"$HOME"/}")" ;; *) SELF_CMD="bash $(printf '%q' "$SELF")" ;; esac
+else
+  SELF_CMD="bash ~/archpost.sh"
+fi
 [[ $EUID -ne 0 ]] || { echo "Run as your normal user, not root."; exit 1; }
 STATE=$HOME/.local/state/archpost.done
 mkdir -p "${STATE%/*}"; touch "$STATE"
@@ -55,12 +71,12 @@ lock_alive() {   # lock_alive DIR: true while the process that took the lock sti
 }
 SCREEN_DIR=${XDG_RUNTIME_DIR:-/tmp}/archpost-screen    # used when the system socket dir /run/screen is not there (new screen, no reboot yet)
 PLAN_FILE=${PLAN_FILE:-$RUNDIR/phase2.plan}; P2_LOG=$RUNDIR/phase2.log; P2_STATUS=$RUNDIR/phase2.status
-if (( STATUS )); then      # bash ~/archpost.sh --status
+if (( STATUS )); then      # archpost.sh --status
   echo "── phase 2 status ──"; cat "$P2_STATUS" 2>/dev/null || echo "(phase 2 has not run)"
-  lock_alive "${XDG_RUNTIME_DIR:-/tmp}/archpost.2.lock" && echo "(running now: bash ~/archpost.sh --attach to watch it)"
+  lock_alive "${XDG_RUNTIME_DIR:-/tmp}/archpost.2.lock" && echo "(running now: $SELF_CMD --attach to watch it)"
   echo "── last lines of $P2_LOG ──"; tail -n 15 "$P2_LOG" 2>/dev/null; exit 0
 fi
-if (( ATTACH )); then      # bash ~/archpost.sh --attach: watch phase 2 live, detach with Ctrl-A D (it keeps running)
+if (( ATTACH )); then      # archpost.sh --attach: watch phase 2 live, detach with Ctrl-A D (it keeps running)
   command -v screen >/dev/null || { echo "screen is not installed: sudo pacman -S screen"; exit 1; }
   if screen -ls 2>/dev/null | grep -q '\.archpost-phase2'; then
     echo "Attaching to phase 2. Detach with Ctrl-A, then D: it keeps running without you."; sleep 1
@@ -75,9 +91,9 @@ if (( ATTACH )); then      # bash ~/archpost.sh --attach: watch phase 2 live, de
     exec tail -n 40 -f "$P2_LOG"
   fi
   echo "Phase 2 is not running (finished, or not started yet)."
-  cat "$P2_STATUS" 2>/dev/null; echo "Report of the last runs: bash ~/archpost.sh --report"; exit 0
+  cat "$P2_STATUS" 2>/dev/null; echo "Report of the last runs: $SELF_CMD --report"; exit 0
 fi
-if (( REPORT )); then      # bash ~/archpost.sh --report: the detailed report of the last runs
+if (( REPORT )); then      # archpost.sh --report: the detailed report of the last runs
   for f in "$RUNDIR"/report-phase1.txt "$RUNDIR"/report-phase2.txt; do
     [[ -f $f ]] && { echo "══ $f ══"; cat "$f"; echo; }
   done
@@ -91,6 +107,7 @@ if (( BACKGROUND )); then  # phase 2 detached from your terminal
     FAIL_WAIT=${ARCHPOST_FAIL_TIMEOUT:-600}      # a failed step waits this long for your decision, then it is skipped
   else
     exec >>"$P2_LOG" 2>&1 </dev/null
+    FAIL_WAIT=${ARCHPOST_FAIL_TIMEOUT:-600}      # used by the failure window (desktop); without one the step is skipped
   fi
   echo "══ phase 2 started $(date '+%F %T') ══"
 fi
@@ -100,12 +117,13 @@ C_B=$'\e[1;36m' C_R=$'\e[1;31m' C_G=$'\e[1;32m' C_Y=$'\e[1;33m' C_0=$'\e[0m'
 LOCKN=1; [[ $PHASE == 2 ]] && LOCKN=2
 LOCK=${XDG_RUNTIME_DIR:-/tmp}/archpost.$LOCKN.lock
 if [[ $LOCKN == 1 ]] && lock_alive "${XDG_RUNTIME_DIR:-/tmp}/archpost.2.lock"; then
-  echo "Phase 2 is still running in the background (bash ~/archpost.sh --status). Run this again when it has finished."; exit 0
+  echo "Phase 2 is still running in the background ($SELF_CMD --status). Run this again when it has finished."; exit 0
 fi
 lock_alive "$LOCK" && { echo "archpost is already running (lock: $LOCK)."; exit 0; }
 mkdir "$LOCK" 2>/dev/null || { echo "archpost is already running (lock: $LOCK)."; exit 0; }
 echo $$ > "$LOCK/pid"
 KEEP_PENDING=0   # 1 = a reboot is needed first: keep the autostart marker (and passwordless sudo) for the next login
+P2_SUDO=/etc/sudoers.d/zz-archpost-phase2   # our temporary rule: "zz" = read last, see start_phase2
 HANDOFF=0        # 1 = phase 2 was started in the background: it owns the sudo rule and the marker now
 P2_DONE=0        # background phase 2 reached its end (an interrupted one is resumed at the next login)
 cleanup() {
@@ -114,7 +132,7 @@ cleanup() {
   (( KEEP_PENDING || HANDOFF )) && drop=0
   (( BACKGROUND && ! P2_DONE )) && drop=0
   if (( drop )); then
-    sudo -n rm -f /etc/sudoers.d/99-installer-tmp /etc/sudoers.d/99-archpost-phase2 2>/dev/null   # temporary passwordless sudo
+    sudo -n rm -f /etc/sudoers.d/99-installer-tmp "$P2_SUDO" /etc/sudoers.d/99-archpost-phase2 2>/dev/null   # temporary passwordless sudo
     rm -f "$HOME/.local/state/archpost.pending"                                                   # first-login autostart marker
   fi
   rm -rf "$LOCK" 2>/dev/null
@@ -151,7 +169,15 @@ notify_waiting() {   # notify_waiting "what" [delay s]: if nobody answers within
   return 0
 }
 
-if ! sudo -n true 2>/dev/null; then notify_waiting "the sudo password is asked in the terminal"; sudo -v || exit 1; notify_done; fi
+if ! sudo -n true 2>/dev/null; then
+  if (( BACKGROUND )); then
+    # phase 2 runs where nobody sees a password prompt: never ask there (start_phase2 makes sure this does not happen)
+    echo "Phase 2 has no passwordless sudo (the temporary rule is gone). Run  $SELF_CMD  in a terminal."
+    notify "archpost: phase 2 needs sudo" "Run  $SELF_CMD  in a terminal: it asks for the password there." critical
+    exit 1
+  fi
+  notify_waiting "the sudo password is asked in the terminal"; sudo -v || exit 1; notify_done
+fi
 ( while true; do sudo -n true; sleep 50; kill -0 "$$" 2>/dev/null || exit; done ) &
 
 # ── network: check, recover, Wi-Fi TUI ──
@@ -209,7 +235,7 @@ print_report() {
       if [[ -n $w ]]; then echo "  lines that look like warnings:"; head -n 6 <<<"$w" | sed 's/^/    /'; fi
     done
     echo
-    echo "All logs: $LOGDIR/<step>.log     again later: bash ~/archpost.sh --report"
+    echo "All logs: $LOGDIR/<step>.log     again later: $SELF_CMD --report"
   )
   printf '%s\n' "$out" > "$rep"; cp "$rep" "$RUNDIR/report-phase$LOGPH.txt"
   echo; echo "══════════════════════════════════════════════════════════════════════"
@@ -246,7 +272,7 @@ net_recover() {
 
 wifi_tui() {  # returns 0 once the internet works
   command -v nmcli >/dev/null || { echo "NetworkManager (nmcli) is missing."; return 1; }
-  type -P dialog >/dev/null || { nmtui connect; online; return; }
+  { type -P dialog >/dev/null || (( UI_GUI )); } || { nmtui connect; online; return; }
   sudo rfkill unblock wifi 2>/dev/null || true
   nmcli radio wifi on 2>/dev/null || true
   local dev sig sec ssid pw pick hidden i
@@ -254,7 +280,7 @@ wifi_tui() {  # returns 0 once the internet works
   local -A secs
   dev=$(nmcli -t -f DEVICE,TYPE device | awk -F: '$2=="wifi"{print $1; exit}')
   if [[ -z $dev ]]; then
-    dialog --msgbox "No Wi-Fi adapter found.\n\nPlug in an Ethernet cable (it connects by itself) or attach a Wi-Fi adapter, then run  bash ~/archpost.sh  again." 10 64 >/dev/tty
+    ui_msg "Wi-Fi" "No Wi-Fi adapter found.\n\nPlug in an Ethernet cable (it connects by itself) or attach a Wi-Fi adapter, then run  $SELF_CMD  again."
     return 1
   fi
   while true; do
@@ -268,33 +294,135 @@ wifi_tui() {  # returns 0 once the internet works
       nets+=("$ssid" "${sig}%   ${sec:-open}")
     done < <(nmcli -t --escape no -f SIGNAL,SECURITY,SSID device wifi list ifname "$dev" --rescan no | sort -t: -k1,1nr)
     items=("${nets[@]}" "__rescan" "Rescan" "__hidden" "Connect to a hidden network" "__skip" "Skip - I will connect later")
-    pick=$(dialog --title "Wi-Fi" --menu "Select a network (strongest first):" 22 72 14 "${items[@]}" 2>&1 >/dev/tty) || return 1
+    pick=$(ui_menu "Wi-Fi" "Select a network (strongest first):" "Back" "" "${items[@]}") || return 1
     hidden=0
     case $pick in
       __rescan) continue ;;
       __skip)   return 1 ;;
-      __hidden) ssid=$(dialog --inputbox "Network name (SSID):" 8 56 2>&1 >/dev/tty) || continue; hidden=1 ;;
+      __hidden) ssid=$(ui_input "Wi-Fi" "Network name (SSID):" "") || continue; hidden=1 ;;
       *)        ssid=$pick ;;
     esac
     pw=""
     if (( hidden )) || [[ -n ${secs[$ssid]:-} && ${secs[$ssid]} != "--" ]]; then
-      pw=$(dialog --insecure --passwordbox "Password for \"$ssid\"  (leave empty for an open network):" 9 64 2>&1 >/dev/tty) || continue
+      pw=$(ui_secret "Wi-Fi" "Password for \"$ssid\"  (leave empty for an open network):") || continue
     fi
-    clear
+    (( UI_GUI )) || clear
     args=(device wifi connect "$ssid" ifname "$dev")
     [[ -n $pw ]] && args+=(password "$pw")
     (( hidden )) && args+=(hidden yes)
     echo "Connecting to \"$ssid\" ..."
     if sudo nmcli "${args[@]}"; then
       for i in {1..15}; do online && return 0; sleep 2; done
-      dialog --msgbox "Connected to \"$ssid\" but there is no internet access.\n\nPick the network again or another one." 9 60 >/dev/tty
+      ui_msg "Wi-Fi" "Connected to \"$ssid\" but there is no internet access.\n\nPick the network again or another one."
     else
-      dialog --msgbox "Could not connect to \"$ssid\".\n\nWrong password? Try again." 8 52 >/dev/tty
+      ui_msg "Wi-Fi" "Could not connect to \"$ssid\".\n\nWrong password? Try again."
     fi
   done
 }
 # every dialog is a place where the script waits for you: a Hyprland notification says so when nobody answers in 15 s
 dialog() { notify_waiting "a question is waiting in the terminal"; command dialog "$@"; local rc=$?; notify_done; return $rc; }
+zenity() { notify_waiting "a question is waiting in a window" 30; command zenity "$@"; local rc=$?; notify_done; return $rc; }
+# ═══════════════════════════ menus: graphical or text ═══════════════════════════
+# One set of functions for every question. UI_GUI=1: zenity windows (needs a Wayland/X display); otherwise dialog in
+# the terminal. Every function returns 0 = OK and 1 = Back / Cancel / Esc, so each menu can go back to the one before.
+# Text mode keys in lists: Right arrow = select (menus) or toggle (check lists), Left arrow = Back.
+# Text fields keep their normal arrow keys. Graphical mode: Enter = select, Esc = Back, or the buttons.
+UI_GUI=${UI_GUI:-0}
+UI_KEYS="→ select   ← back"
+ui_dialogrc() {   # dialog's rc file: bindkey WIDGET CURSES_KEY DIALOG_KEY
+  export DIALOGRC=${TMPDIR:-/tmp}/archinstall-$EUID.dialogrc
+  cat > "$DIALOGRC" <<'RC'
+bindkey menubox   LEFT  CANCEL
+bindkey menu      LEFT  CANCEL
+bindkey menubox   RIGHT OK
+bindkey menu      RIGHT OK
+bindkey checklist LEFT  CANCEL
+bindkey checklist RIGHT TOGGLE
+bindkey radiolist LEFT  CANCEL
+bindkey radiolist RIGHT TOGGLE
+RC
+}
+ui_dialogrc
+_dlg() { DIALOG_TIMEOUT=5 dialog ${UI_TIMEOUT:+--timeout "$UI_TIMEOUT"} "$@" 2>&1 >/dev/tty; }
+_gtxt() {   # dialog text -> zenity text: no \Z colour codes, markup characters escaped
+  local t=$1
+  t=$(sed -E 's/\\Z[0-7bBuUrRn]//g' <<<"$t")
+  t=${t//&/&amp;}; t=${t//</&lt;}; t=${t//>/&gt;}
+  printf '%s' "$t"
+}
+_zen() { zenity "$@" 2>/dev/null; }
+
+# ui_menu TITLE TEXT BACK_LABEL DEFAULT_TAG  tag item  tag item ...   -> prints the chosen tag
+ui_menu() {
+  local title=$1 text=$2 back=$3 def=$4 out; shift 4
+  if (( UI_GUI )); then
+    out=$(_zen --list --title="$title" --text="$(_gtxt "$text")" --ok-label="Select" --cancel-label="$back" \
+          --width=860 --height=560 ${UI_TIMEOUT:+--timeout="$UI_TIMEOUT"} --column=tag --column="Choice" --hide-column=1 --print-column=1 "$@") || return $?
+    out=${out%%|*}
+  else
+    out=$(_dlg --title "$title" --ok-label "Select" --cancel-label "$back" ${def:+--default-item "$def"} \
+          --menu "$text\n$UI_KEYS" 0 0 0 "$@") || return $?
+  fi
+  [[ -n $out ]] || return 1
+  printf '%s\n' "$out"
+}
+
+# ui_check TITLE TEXT BACK_LABEL  tag item on|off ...   -> prints the ticked tags, one per line
+ui_check() {
+  local title=$1 text=$2 back=$3 k d s; shift 3
+  if (( UI_GUI )); then
+    local -a rows=()
+    while (($#)); do k=$1 d=$2 s=$3; shift 3; rows+=("$([[ $s == on ]] && echo TRUE || echo FALSE)" "$k" "$d"); done
+    _zen --list --checklist --title="$title" --text="$(_gtxt "$text")" --ok-label="Done" --cancel-label="$back" \
+         --width=900 --height=620 --column="On" --column=tag --column="Item" --hide-column=2 --print-column=2 \
+         --separator=$'\n' "${rows[@]}" || return 1
+  else
+    _dlg --title "$title" --ok-label "Done" --cancel-label "$back" --separate-output \
+         --checklist "$text\nSPACE or → = toggle   ENTER = done   ← = back (changes dropped)" 0 0 0 "$@" || return 1
+  fi
+}
+
+# ui_yesno TITLE TEXT YES_LABEL NO_LABEL [defaultno] [timeout_s]   (0 = yes; 1 = no/back; 5 = timeout)
+ui_yesno() {
+  local title=$1 text=$2 yes=$3 no=$4 dno=${5:-} tmo=${6:-} rc
+  if (( UI_GUI )); then
+    _zen --question --title="$title" --text="$(_gtxt "$text")" --ok-label="$yes" --cancel-label="$no" \
+         --width=640 ${dno:+--default-cancel} ${tmo:+--timeout="$tmo"}; rc=$?
+  else
+    DIALOG_TIMEOUT=5 dialog --colors --title "$title" --yes-label "$yes" --no-label "$no" ${dno:+--defaultno} \
+           ${tmo:+--timeout "$tmo"} --yesno "$text" 0 0 >/dev/tty; rc=$?
+  fi
+  return $rc
+}
+
+ui_msg() {   # ui_msg TITLE TEXT
+  if (( UI_GUI )); then _zen --info --title="$1" --text="$(_gtxt "$2")" --width=600
+  else dialog --colors --title "$1" --msgbox "$2" 0 0 >/dev/tty; fi
+  return 0
+}
+
+ui_input() {   # ui_input TITLE TEXT DEFAULT [BACK_LABEL]   -> prints the text
+  if (( UI_GUI )); then
+    _zen --entry --title="$1" --text="$(_gtxt "$2")" --entry-text="$3" --ok-label="OK" --cancel-label="${4:-Back}" --width=600
+  else _dlg --title "$1" --ok-label "OK" --cancel-label "${4:-Back}" --inputbox "$2" 0 0 "$3"; fi
+}
+
+ui_secret() {   # ui_secret TITLE TEXT [BACK_LABEL]   -> prints the typed secret
+  if (( UI_GUI )); then
+    _zen --entry --hide-text --title="$1" --text="$(_gtxt "$2")" --ok-label="OK" --cancel-label="${3:-Back}" --width=600
+  else _dlg --title "$1" --ok-label "OK" --cancel-label "${3:-Back}" --insecure --passwordbox "$2" 0 0; fi
+}
+# ═══════════════════════════════════════════════════════════════════════════════
+ui_text() {   # ui_text TITLE FILE: show a (log) file
+  if (( UI_GUI )); then _zen --text-info --title="$1" --filename="$2" --width=1000 --height=700 --font=monospace
+  else dialog --title "$1" --exit-label "Back" --textbox "$2" 0 0 >/dev/tty; fi
+  return 0
+}
+# graphical menus inside the desktop (zenity; installed by archinstall, else after the network check), text menus
+# otherwise. ARCH_TUI=1 forces text menus. A background phase 2 only uses them for a failed step.
+gui_check() { [[ -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} && ${ARCH_TUI:-0} != 1 ]] && type -P zenity >/dev/null && UI_GUI=1; return 0; }
+gui_check
+
 
 net_diag() {
   echo "--- network diagnostics ---"
@@ -315,15 +443,18 @@ ensure_net() {  # 0 = online (recovers or asks for Wi-Fi when needed)
     echo "${C_Y}The running kernel ($(uname -r)) was replaced by an upgrade, so its drivers cannot load any more.${C_0}"
     echo "A reboot fixes this; the post-install continues by itself after you log in."
     KEEP_PENDING=1
-    printf 'Reboot now? [y/N] '; notify_waiting "reboot needed: answer in the terminal"; read -rn1 k </dev/tty; notify_done; echo
-    [[ $k == [yY] ]] && sudo reboot
+    ui_yesno "Reboot needed" "The running kernel was replaced by an upgrade, so its drivers cannot load any more.\nThe post-install continues by itself after you log in again.\n\nReboot now?" "Reboot" "Not now" defaultno && sudo reboot
     return 1
   fi
   wifi_tui
 }
 
 countdown() {  # countdown <seconds>: Enter = start now, c = cancel (returns 1)
-  local n=$1 k
+  local n=$1 k rc
+  if (( UI_GUI )); then
+    ui_yesno "Arch post-install" "The post-install starts in $n seconds.\n\nPhase 1: graphics, Caelestia desktop, browser, office, Tailscale, TailRemote.\nPhase 2: the long downloads and builds." "Start now" "Cancel" "" "$n"; rc=$?
+    (( rc == 0 || rc == 5 )); return
+  fi
   while (( n > 0 )); do
     printf '\r\033[K  Post-install starts in %2d s    [Enter] start now    [c] cancel ' "$n"
     if read -rsn1 -t1 k </dev/tty; then
@@ -339,10 +470,10 @@ if (( FIRSTRUN )); then
   printf '%s=== Arch post-install (phase 2) ===%s\n\n' "$C_B" "$C_0"
   if online; then
     echo "Internet connection: OK."
-    countdown 30 || { echo "Cancelled. Run  bash ~/archpost.sh  when you are ready."; exit 0; }
+    countdown 30 || { echo "Cancelled. Run  $SELF_CMD  when you are ready."; exit 0; }
   else
     echo "No internet connection: choose a Wi-Fi network (or plug in a cable)."
-    ensure_net || { echo "No network. Connect (nmtui / iwctl), then run  bash ~/archpost.sh"; exit 0; }
+    ensure_net || { echo "No network. Connect (nmtui / iwctl), then run  $SELF_CMD"; exit 0; }
   fi
 fi
 net_ok() {   # a background run cannot ask for Wi-Fi: it waits for the network instead
@@ -350,9 +481,12 @@ net_ok() {   # a background run cannot ask for Wi-Fi: it waits for the network i
   if (( BACKGROUND )); then for i in $(seq 1 20); do online && return 0; sleep 15; done; return 1; fi
   ensure_net
 }
-net_ok || { echo "No internet connection: cannot continue. Connect, then run  bash ~/archpost.sh"; exit 1; }
+net_ok || { echo "No internet connection: cannot continue. Connect, then run  $SELF_CMD"; exit 1; }
 type -P dialog >/dev/null || sudo pacman -S --needed --noconfirm dialog >/dev/null
 command -v lua    >/dev/null || sudo pacman -S --needed --noconfirm lua    >/dev/null
+if [[ -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} ]] && ! type -P zenity >/dev/null; then
+  sudo pacman -S --needed --noconfirm zenity >/dev/null 2>&1 || true; gui_check
+fi
 
 # opencode first, so the "o" entry of the failure menu works from the very first step
 export PATH="$HOME/.opencode/bin:$PATH"
@@ -399,14 +533,17 @@ CAELESTIA_RULES=(
   'remove caelestia-shell-plugins-git\?'  'y'   # repo caelestia-shell replaces the plugins build; the plugins step puts it back
   'proceed with installation'      ''     # asked twice (or more): Enter every time
 )
-MODELS="qwen3.5:9b qwen3-coder"   # space-separated tags from ollama.com/library
+# Ollama models: "auto" = chosen by the graphics memory (VRAM), so every model fits on the GPU (see auto_models);
+# or a space-separated list of tags from ollama.com/library
+MODELS=auto
 
 # unattended yay: no diff/clean/edit prompts, build deps removed automatically
 YAY_OPTS=(--noconfirm --answerclean None --answerdiff None --answeredit None --answerupgrade None --removemake)
 
 STEP_LIST='gpu|Graphics drivers (NVIDIA / Radeon / Intel / auto)|on
 essentials|Essentials: Firefox, LibreOffice, NewsFlash, notifications (phase 1)|on
-tailremote|TailRemote: remote desktop over Tailscale (AUR tailremote, phase 1)|on
+tailremote|TailRemote: remote desktop in the browser over Tailscale (AUR tailremote, phase 1)|on
+deferred|Packages archinstall left for after the first login (VMs, Docker, gaming, GUI tools)|on
 ollamapkg|Ollama + GPU backend, large download (phase 2, background)|on
 services|Start and enable services|on
 ollamagpu|Ollama GPU access + diagnostics (for the chosen GPU)|on
@@ -421,13 +558,13 @@ bluetooth|Bluetooth: service, blueman tray applet (autostart), Caelestia shell r
 mcconfig|mc_config: Midnight Commander for games and ROMs|on
 flightdeck|FlightDeck: Hyprland / Caelestia configuration manager (AUR)|on
 gliff|gliff: Hyprland remote desktop over SSH (built from source)|on
-mousepad|Mousepad text editor, default for text files|on
+mousepad|Mousepad text editor, default for text files (phase 2)|on
 signed|Signed: PDF editor from Omarchy (default for PDF files)|on
 lsw|LSW: Windows 11 in a VM with native Wayland windows (AUR lsw-bin)|on
 hype|Hype: Markdown presentations, export to PDF / PowerPoint (built from source)|on
 themes100|100 Omarchy themes for Hype (about 4 GB download, plus the installed copies)|on
 trex|TRex: screen OCR in 6 languages + QR codes (Python venv)|on
-tailscale|Tailscale: install, enable tailscaled, log in (opens a login URL)|on
+tailscale|Tailscale: install, enable tailscaled, log in (phase 1: login page in Firefox + QR code)|on
 opencode|Install opencode (AI CLI for fixing the OS)|on
 plugins|Caelestia shell plugins (right after caelestia install, same session)|on'
 
@@ -458,9 +595,28 @@ ollama-bin|Ollama prebuilt binary (replaces repo ollama)|on
 ollama-cuda12-bin|Ollama CUDA 12 backend for Maxwell/Pascal|on'
 GPU_intel='vulkan-intel|Intel Vulkan driver|on
 lib32-vulkan-intel|Intel Vulkan driver 32-bit|on
-intel-media-driver|VA-API video acceleration|on
+intel-media-driver|VA-API video acceleration (Broadwell and newer)|on
+libva-intel-driver|VA-API video acceleration (older Intel, up to Coffee Lake)|on
 intel-gpu-tools|intel_gpu_top and friends|on
 ollama-vulkan|Ollama Vulkan backend|on'
+# Older cards (see gpu_class): no proprietary driver, no ROCm/CUDA. Ollama then runs on Vulkan or on the CPU.
+GPU_nvidia_nouveau='mesa|Mesa with nouveau, the open driver for older NVIDIA (ION, GT/GTX 2xx-7xx, Kepler GTX 860M)|on
+lib32-mesa|Mesa 32-bit|on
+vulkan-nouveau|Vulkan (NVK) for Kepler and newer|on
+ollama|Ollama on the CPU (no CUDA driver for this card)|on'
+GPU_radeon_legacy='vulkan-radeon|AMD Vulkan driver (GCN cards on amdgpu)|on
+lib32-vulkan-radeon|AMD Vulkan driver 32-bit|on
+libva-mesa-driver|VA-API video acceleration|on
+ollama-vulkan|Ollama Vulkan backend (no ROCm for cards older than Vega)|on'
+# hybrid laptops (Intel/AMD screen + NVIDIA chip): the NVIDIA part on top of the primary list
+GPU_hybrid_open='nvidia-open|NVIDIA open kernel modules (second GPU)|on
+nvidia-utils|NVIDIA userspace driver|on
+nvidia-prime|prime-run: start an app on the NVIDIA GPU|on
+ollama-cuda|Ollama CUDA backend (runs on the NVIDIA GPU)|on'
+GPU_hybrid_legacy='nvidia-580xx-dkms|NVIDIA 580xx driver for Maxwell/Pascal (second GPU, AUR)|on
+nvidia-580xx-utils|NVIDIA 580xx userspace (AUR)|on
+linux-headers|Kernel headers (needed for DKMS)|on
+nvidia-prime|prime-run: start an app on the NVIDIA GPU|on'
 # (greetd and NetworkManager are deliberately not here: restarting them would
 #  kill your session or network.)
 # ═════════════════════════════════════════════════════════════════════════════
@@ -490,94 +646,160 @@ wants_pkg caelestia-cli     || nowant caelestia plugins keybinds
 wants_pkg docker            || nowant containers
 wants_pkg python-playwright || nowant playwright
 wants_pkg mc                || nowant mcconfig
+deferred_pkgs() { [[ -f $CHOICES ]] && sed -n 's/^defer=//p' "$CHOICES"; return 0; }
+[[ -n $(deferred_pkgs) ]]   || nowant deferred
+RAM_MB=$(awk '/^MemTotal/{print int($2/1024)}' /proc/meminfo)
+LOWRAM=0; (( RAM_MB < 4096 )) && LOWRAM=1
+if (( LOWRAM )); then
+  # under 4 GB (e.g. 1.5 GB netbooks): no local AI, no VMs or containers, no long Qt/Rust builds; you can still tick them
+  nowant ollamapkg ollamagpu ollama llm containers lsw playwright themes100 hype gliff
+  FLIGHTDECK_PKG=astra-flightdeck-bin    # precompiled: building it needs more memory than this machine has
+fi
 # "caelestia install" pulls the repo caelestia-shell, which replaces the plugins build: the plugins step must run
 # again whenever the shell is not the plugins build, whatever the done-list says
 if wants_pkg caelestia-cli; then
   if [[ ${STEP[caelestia]} == on ]] || ! inst caelestia-shell-plugins-git; then STEP[plugins]=on; fi
 fi
 
-dlg() { dialog "$@" 2>&1 >/dev/tty; }
-msg() { dialog --msgbox "$1" 10 66 >/dev/tty; }
+msg() { ui_msg "Arch post-install" "$1"; }
 
-GPU_VENDOR="" GPU_LEGACY=0
+GPU_VENDOR="" GPU_LEGACY=0 GPU_CLASS="" GPU_SKIP=0
 GPU_STATE=$HOME/.local/state/archpost.gpu
 declare -A GSEL
 
-# prints amd | nvidia | intel (the boot/primary GPU if known, else the first one found); empty if none
-detect_gpu() {
-  local d cls v first="" pick=""
+# GPUs of this machine, one line each: "vendor device-id boot_vga kernel-driver", the primary (boot) GPU first
+list_gpus() {
+  local d cls v drv boot; local -a first=() rest=()
   for d in "${PCI_SYSFS:-/sys/bus/pci/devices}"/*; do
     [[ -r $d/class && -r $d/vendor ]] || continue
     cls=$(<"$d/class"); [[ $cls == 0x03* ]] || continue
     case $(<"$d/vendor") in 0x1002) v=amd ;; 0x10de) v=nvidia ;; 0x8086) v=intel ;; *) continue ;; esac
-    [[ -n $first ]] || first=$v
-    if [[ -r $d/boot_vga && $(<"$d/boot_vga") == 1 ]]; then pick=$v; fi
+    drv=$(basename "$(readlink -f "$d/driver" 2>/dev/null)" 2>/dev/null); boot=0
+    [[ -r $d/boot_vga && $(<"$d/boot_vga") == 1 ]] && boot=1
+    if (( boot )); then first+=("$v $(<"$d/device") $boot ${drv:-none}"); else rest+=("$v $(<"$d/device") $boot ${drv:-none}"); fi
   done
-  echo "${pick:-$first}"
+  printf '%s\n' "${first[@]}" "${rest[@]}" | sed '/^$/d'
+}
+# prints amd | nvidia | intel: the boot/primary GPU if known, else the first one found; empty if none
+detect_gpu() { list_gpus | head -n1 | cut -d' ' -f1; }
+
+# NVIDIA's own driver only covers newer cards:
+#   Turing and newer (GTX 16xx, RTX; PCI id 0x1e00 and up)                 -> nvidia-open
+#   Maxwell, Pascal, Volta (GTX 750..10xx, GTX 860M GM107 = 0x1392, 840M)  -> nvidia-580xx (AUR, the last series for them)
+#   Kepler, Fermi, Tesla (ION, 9xxx, GT/GTX 2xx..7xx, GTX 560M, 860M GK104) -> nouveau: their last drivers (470/390/340)
+#     do not build on current kernels, so the open Mesa driver is the only one that works
+nvidia_gen() {   # nvidia_gen 0xDEVID -> open | legacy | nouveau
+  local id=$(( 16#${1#0x} ))
+  if (( id >= 0x1e00 )); then echo open
+  elif (( (id >= 0x1340 && id < 0x1440) || (id >= 0x15f0 && id < 0x1600) || (id >= 0x17c0 && id < 0x1800) || (id >= 0x1b00 && id < 0x1e00) )); then echo legacy
+  else echo nouveau; fi
+}
+nvidia_is_legacy() { local l; l=$(list_gpus | awk '$1=="nvidia"{print $2; exit}'); [[ -n $l && $(nvidia_gen "$l") == legacy ]]; }
+amd_has_rocm() {   # ROCm (Ollama on an AMD GPU) needs gfx9 (Vega) or newer on the amdgpu driver
+  local f v=0
+  for f in /sys/class/kfd/kfd/topology/nodes/*/properties; do
+    [[ -r $f ]] || continue
+    v=$(awk '$1=="gfx_target_version"{print $2}' "$f"); (( ${v:-0} >= 90000 )) && return 0
+  done
+  return 1
+}
+gpu_class() {   # radeon | radeon_legacy | nvidia | nvidia_legacy | nvidia_nouveau | intel; fails without a GPU
+  local v id drv
+  read -r v id _ drv < <(list_gpus | head -n1) || return 1
+  case $v in
+    amd)    if [[ $drv == amdgpu ]] && amd_has_rocm; then echo radeon; else echo radeon_legacy; fi ;;
+    nvidia) case $(nvidia_gen "$id") in open) echo nvidia ;; legacy) echo nvidia_legacy ;; *) echo nvidia_nouveau ;; esac ;;
+    intel)  echo intel ;;
+    *) return 1 ;;
+  esac
+}
+hybrid_nvidia() {   # a second NVIDIA GPU next to an Intel/AMD primary: prints open | legacy (nothing for nouveau-only cards)
+  local v id g
+  [[ $(detect_gpu) == nvidia ]] && return 0
+  while read -r v id _; do
+    [[ $v == nvidia ]] || continue
+    g=$(nvidia_gen "$id"); [[ $g == nouveau ]] || echo "$g"; return 0
+  done < <(list_gpus | tail -n +2)
+}
+gpu_data() {   # gpu_data CLASS: the package list (name|description|on) for this machine
+  local c=$1 h; local -n D="GPU_$c"
+  printf '%s\n' "$D"
+  h=$(hybrid_nvidia)
+  if [[ -n $h && $c != nvidia* ]]; then
+    local -n H="GPU_hybrid_$h"; printf '%s\n' "$H"
+  fi
+}
+auto_gpu() {  # unattended GPU choice
+  local c
+  c=$(gpu_class) || return 1
+  GPU_LEGACY=0; [[ $c == nvidia_legacy ]] && GPU_LEGACY=1
+  GSEL=(); init_sel "$(gpu_data "$c")" GSEL
+  GPU_VENDOR=${c%%_*}; GPU_CLASS=$c
+  echo "$GPU_VENDOR" > "$GPU_STATE"
+  echo "GPU detected automatically: $c$( [[ -n $(hybrid_nvidia) ]] && echo " + NVIDIA ($(hybrid_nvidia)) as second GPU")"
+  [[ $c == nvidia_nouveau ]] && echo "   (older NVIDIA card: the open nouveau driver; Ollama runs on the CPU)"
+  return 0
 }
 
-choose_gpu() {
-  local det c data
-  det=$(detect_gpu); [[ $det == amd ]] && det=radeon
-  c=$(dlg --title "Graphics" --cancel-label "Skip" --menu "Install drivers and the Ollama backend for which GPU?" 16 74 4 \
-      auto   "1. Automatic (detected: ${det:-nothing recognised})" \
-      nvidia "2. NVIDIA" \
-      radeon "3. AMD Radeon" \
-      intel  "4. Intel") || return 1
-  if [[ $c == auto ]]; then
-    [[ -n $det ]] || { msg "No NVIDIA, AMD or Intel GPU was detected (a virtual GPU?). Pick one manually."; return 1; }
-    c=$det
-  fi
-  GPU_LEGACY=0
-  if [[ $c == nvidia ]]; then
-    dialog --title "NVIDIA generation" --yesno "Is the card Turing (GTX 16xx / RTX 20xx) or newer?\n\nYes: nvidia-open (official repo).\nNo (GTX 900/1000 or older): legacy 580xx driver from the AUR." 11 70 >/dev/tty || { c=nvidia_legacy; GPU_LEGACY=1; }
-  fi
-  local -n D="GPU_$c"; data=$D
-  GSEL=(); init_sel "$data" GSEL
-  pick "GPU packages: $c" "$data" GSEL || return 1
-  GPU_VENDOR=${c%%_*}
-  echo "$GPU_VENDOR" > "$GPU_STATE"
+choose_gpu() {   # 0 = chosen (or skipped: GPU_SKIP=1), 1 = Back
+  local det c data stage=1
+  det=$(gpu_class 2>/dev/null || true)
+  GPU_SKIP=0
+  while true; do
+    case $stage in
+      1) c=$(ui_menu "Graphics" "Install drivers and the Ollama backend for which GPU?" "Back" "auto" \
+             auto   "1. Automatic (detected: ${det:-nothing recognised}$( [[ -n $(hybrid_nvidia) ]] && echo " + NVIDIA second GPU"))" \
+             nvidia "2. NVIDIA" \
+             radeon "3. AMD Radeon" \
+             intel  "4. Intel" \
+             skip   "5. Skip: no graphics packages") || return 1
+         case $c in
+           skip) GPU_SKIP=1; return 0 ;;
+           auto) [[ -n $det ]] || { msg "No NVIDIA, AMD or Intel GPU was detected (a virtual GPU?). Pick one manually."; continue; }
+                 c=$det; stage=3 ;;
+           nvidia) stage=2 ;;
+           radeon) c=radeon; amd_has_rocm || c=radeon_legacy; stage=3 ;;
+           *) stage=3 ;;
+         esac ;;
+      2) c=$(ui_menu "NVIDIA generation" "Which NVIDIA card is it?" "Back" "${det#nvidia}" \
+             nvidia         "Turing or newer: GTX 16xx, RTX (nvidia-open)" \
+             nvidia_legacy  "Maxwell / Pascal: GTX 750-10xx, GTX 860M/960M (580xx driver, AUR)" \
+             nvidia_nouveau "Older: ION, GT/GTX 2xx-7xx, GTX 560M (open nouveau driver)") || { stage=1; continue; }
+         stage=3 ;;
+      3) data=$(gpu_data "$c")
+         GSEL=(); init_sel "$data" GSEL
+         pick "GPU packages: $c" "$data" GSEL || { stage=1; continue; }
+         GPU_LEGACY=0; [[ $c == nvidia_legacy ]] && GPU_LEGACY=1
+         GPU_VENDOR=${c%%_*}; GPU_CLASS=$c
+         echo "$GPU_VENDOR" > "$GPU_STATE"
+         return 0 ;;
+    esac
+  done
 }
-pick() {  # pick "Title" "data" ARRAYNAME
+pick() {  # pick "Title" "data" ARRAYNAME [BACK_LABEL]: 1 = Back (selection unchanged)
   local title=$1 data=$2; local -n S=$3
   local -a args=(); local k d s out
   while IFS='|' read -r k d s; do [[ -n $k ]] && args+=("$k" "$d" "${S[$k]}"); done <<<"$data"
-  out=$(dlg --separate-output --title "$title" --checklist "SPACE = toggle   ENTER = confirm" 22 76 14 "${args[@]}") || return 1
+  out=$(ui_check "$title" "Tick what you want." "${4:-Back}" "${args[@]}") || return 1
   while IFS='|' read -r k d s; do [[ -n $k ]] && S[$k]=off; done <<<"$data"
   while read -r k; do [[ -n $k ]] && S[$k]=on; done <<<"$out"
 }
 
 # ─────────────────────────────── TUI / auto ───────────────────────────────────
-nvidia_is_legacy() {  # Pascal/Maxwell and older (PCI device id below 0x1e00) need the 580xx driver
-  local d id
-  for d in "${PCI_SYSFS:-/sys/bus/pci/devices}"/*; do
-    [[ -r $d/vendor && $(<"$d/vendor") == 0x10de && -r $d/class && $(<"$d/class") == 0x03* ]] || continue
-    id=$(<"$d/device"); (( 16#${id#0x} < 16#1e00 )) && return 0
-  done
-  return 1
-}
 
-auto_gpu() {  # unattended GPU choice
-  local det c="" data
-  det=$(detect_gpu)
-  case $det in amd) c=radeon ;; nvidia) c=nvidia ;; intel) c=intel ;; *) return 1 ;; esac
-  GPU_LEGACY=0
-  if [[ $c == nvidia ]] && nvidia_is_legacy; then c=nvidia_legacy; GPU_LEGACY=1; fi
-  local -n D="GPU_$c"; data=$D
-  GSEL=(); init_sel "$data" GSEL
-  GPU_VENDOR=${c%%_*}
-  echo "$GPU_VENDOR" > "$GPU_STATE"
-  echo "GPU detected automatically: $c"
-}
-
-
-# Two phases. Phase 1 is what you need to start working (drivers, desktop shell, shortcut manager, browser, office);
-# phase 2 is everything with a long download or compilation and runs in the background while you use the system.
-ORDER1=(gpu services snapper caelestia plugins keybinds bluetooth essentials tailremote mousepad)
-ORDER2=(tailscale trex signed lsw flightdeck gliff mcconfig hype playwright themes100 containers ollamapkg ollamagpu ollama llm opencode)
+# Two phases. Phase 1 = a usable desktop as fast as possible: drivers, the Caelestia shell, browser + office, and the
+# remote tools (Tailscale + TailRemote). Phase 2 = everything else (long downloads and builds), in the foreground by
+# default or in the background (asked at the start).
+# tailscale + tailremote last in phase 1: the login needs you (and Firefox), and TailRemote needs the login.
+# They never block: if you do not log in right away, phase 1 goes on and the login waits for you at the end.
+# bluetooth before keybinds: both append to hypr-user.lua and the keybind-menu loader line must stay the last one
+ORDER1=(gpu services snapper caelestia plugins bluetooth keybinds essentials tailscale tailremote)
+# deferred first: the packages archinstall left for after the first login (Docker before containers, playwright, ...)
+ORDER2=(deferred mousepad trex signed lsw flightdeck gliff mcconfig hype playwright themes100 containers ollamapkg ollamagpu ollama llm opencode)
 ORDER=("${ORDER1[@]}" "${ORDER2[@]}")
 phase_of() { local i; for i in "${ORDER2[@]}"; do [[ $i == "$1" ]] && { echo 2; return; }; done; echo 1; }
 declare -A TITLE=(
+  [deferred]="Deferred packages from archinstall (VMs, Docker, gaming, GUI tools)"
   [gpu]="Graphics drivers"                       [essentials]="Essentials (Firefox, LibreOffice, NewsFlash)"  [tailremote]="TailRemote"  [ollamapkg]="Ollama + GPU backend"
   [services]="Starting and enabling services"
   [ollamagpu]="Ollama GPU access + diagnostics"  [snapper]="Btrfs snapshots (snapper + snap-pac)"
@@ -601,7 +823,7 @@ EXISTING=1
 { (( FIRSTRUN )) || [[ -f $PENDING ]]; } && EXISTING=0
 [[ $MODE_FORCE == fresh ]] && EXISTING=0
 [[ $MODE_FORCE == existing ]] && EXISTING=1
-{ [[ -t 0 && -t 1 ]] && type -P dialog >/dev/null; } || YES=1     # no terminal: never ask
+{ { [[ -t 0 && -t 1 ]] && type -P dialog >/dev/null; } || (( UI_GUI )); } || YES=1     # nobody to ask: never ask
 
 declare -A PST=() PINFO=() PCONF=() ACTION=() RES=()
 declare -a KEPT=()
@@ -619,34 +841,26 @@ svc_units() {                     # units the services step enables: chosen in a
   else for u in "${!SVC[@]}"; do [[ ${SVC[$u]} == on ]] && echo "$u"; done; fi
 }
 
-gpu_class() {   # gpu_class: vendor class of this machine (radeon | nvidia | nvidia_legacy | intel); fails without a GPU
-  local det c; det=$(detect_gpu)
-  case $det in amd) c=radeon ;; nvidia) c=nvidia ;; intel) c=intel ;; *) return 1 ;; esac
-  [[ $c == nvidia ]] && nvidia_is_legacy && c=nvidia_legacy
-  echo "$c"
-}
 
 probe_gpu() {   # graphics drivers only; the Ollama backend is probe_ollamapkg
   local c k d sel; local -a miss=()
   c=$(gpu_class) || { st gpu ok "no NVIDIA/AMD/Intel GPU detected: nothing to do"; return; }
-  local -n D="GPU_$c"
   while IFS='|' read -r k d sel; do
     if [[ -n $k && $sel == on && ! $k =~ ^(ollama|rocm) ]]; then inst "$k" || miss+=("$k"); fi
-  done <<<"$D"
+  done < <(gpu_data "$c")
   if ((${#miss[@]})); then st gpu partial "missing: ${miss[*]}"; else st gpu ok "$c graphics drivers installed"; fi
 }
 
 probe_ollamapkg() {
   local c k d sel; local -a miss=() wrong=()
   c=$(gpu_class) || { st ollamapkg ok "no GPU detected: nothing to do"; return; }
-  local -n D="GPU_$c"
   while IFS='|' read -r k d sel; do
     if [[ -n $k && $sel == on && $k =~ ^(ollama|rocm) ]]; then inst "$k" || miss+=("$k"); fi
-  done <<<"$D"
-  case ${c%%_*} in
+  done < <(gpu_data "$c")
+  case $c in
     radeon) inst ollama-cuda && wrong+=(ollama-cuda) ;;
-    nvidia) inst ollama-rocm && wrong+=(ollama-rocm) ;;
-    intel)  inst ollama-cuda && wrong+=(ollama-cuda); inst ollama-rocm && wrong+=(ollama-rocm) ;;
+    nvidia|nvidia_legacy) inst ollama-rocm && wrong+=(ollama-rocm) ;;
+    *) [[ -n $(hybrid_nvidia) ]] || { inst ollama-cuda && wrong+=(ollama-cuda); }; inst ollama-rocm && wrong+=(ollama-rocm) ;;
   esac
   if grep -qE '^IgnorePkg.*ollama' /etc/pacman.conf 2>/dev/null; then
     st ollamapkg conflict "ollama is pinned in IgnorePkg ($(pacman -Q ollama 2>/dev/null)): an earlier run pinned it, it gets no updates"
@@ -658,18 +872,101 @@ probe_ollamapkg() {
   else st ollamapkg ok "Ollama and the $c backend are installed"; fi
 }
 
+probe_deferred() {
+  local p; local -a miss=()
+  while read -r p; do [[ -n $p ]] && { inst "$p" || miss+=("$p"); }; done < <(deferred_pkgs)
+  if ((${#miss[@]})); then st deferred missing "not installed yet: ${miss[*]}"; else st deferred ok "nothing left from archinstall"; fi
+}
+
 probe_essentials() {
   local p; local -a miss=()
   for p in firefox $OFFICE_PKGS $EARLY_APPS libnotify; do inst "$p" || miss+=("$p"); done
   if ((${#miss[@]})); then st essentials missing "not installed: ${miss[*]}"; else st essentials ok "Firefox, $OFFICE_PKGS, $EARLY_APPS installed"; fi
 }
 
+# ── TailRemote <-> Tailscale (read-only helpers, used by the probes and the steps) ──
+# TailRemote's host (a systemd USER unit) publishes itself with "tailscale serve" on https://<host>.<tailnet>.ts.net:7443
+# (local backend 127.0.0.1:7442). That needs three things, otherwise "tailremote status" shows
+# "NetworkError: tailscale serve failed (exit -1)":
+#   1. Tailscale logged in   2. your user as Tailscale operator (tailscale set --operator=$USER)
+#   3. "HTTPS Certificates" enabled in the admin console (DNS page). Without it "tailscale serve" waits on an "enable"
+#      link and gets killed. This cannot be scripted: it is a tailnet setting you switch on once in the browser.
+TS_ADMIN_DNS=https://login.tailscale.com/admin/dns
+TR_UNIT=tailremote-host.service
+ts_logged_in()   { command -v tailscale >/dev/null && tailscale ip -4 &>/dev/null; }
+ts_operator_ok() { [[ $(tailscale debug prefs 2>/dev/null) == *"\"OperatorUser\": \"${USER:-$(id -un)}\""* ]]; }
+ts_cert_domain() {   # this node's HTTPS name (gamer.tailXXXX.ts.net); empty while HTTPS certificates are off
+  command -v python3 >/dev/null || return 0
+  tailscale status --json 2>/dev/null | python3 -c 'import json, sys
+try: d = json.load(sys.stdin)
+except Exception: sys.exit(0)
+print(((d.get("CertDomains") or [""])[0]).rstrip("."))' 2>/dev/null || true
+}
+tr_net_error()   { tailremote status 2>/dev/null | sed -n 's/^NetworkError:[[:space:]]*//p' | head -n1 || true; }
+tr_serve_ok()    { [[ $(tailscale serve status 2>/dev/null) == *:7443* ]]; }
+ts_login() {   # ts_login [timeout s]: log this machine in to Tailscale, made impossible to miss: a banner and a QR code in
+               # the terminal, the login page opened in your browser, and a notification with the link every 3 minutes
+  local tmo=${1:-900} out pid url="" i me=${USER:-$(id -un)}
+  ts_logged_in && return 0
+  out=$(mktemp)
+  ( timeout "$tmo" sudo tailscale up --operator="$me" --qr >"$out" 2>&1 ) & pid=$!
+  for i in $(seq 1 60); do
+    url=$(grep -o 'https://login\.tailscale\.com/[^[:space:]]*' "$out" | head -n1 || true)
+    [[ -n $url ]] && break
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 1
+  done
+  if [[ -n $url ]]; then
+    sleep 1   # let the QR code finish
+    printf '\n%s╔══════════════════════════════════════════════════════════════════════╗\n' "$C_Y"
+    printf '║  %-68s║\n' "TAILSCALE LOGIN NEEDED: log in with the page that just opened in" \
+      "your browser, or with the link / QR code below (a phone works too)." "Waiting up to $((tmo / 60)) minutes ..."
+    printf '╚══════════════════════════════════════════════════════════════════════╝%s\n' "$C_0"
+    cat "$out"; echo
+    [[ -n ${WAYLAND_DISPLAY:-} ]] && command -v xdg-open >/dev/null && { setsid xdg-open "$url" &>/dev/null & }
+    notify_done
+    ( while :; do notify "Tailscale: log in now" "$url" critical; sleep 180; done ) &>/dev/null &
+    NOTIFY_PID=$!
+  else
+    cat "$out"
+  fi
+  wait "$pid" || true
+  notify_done; rm -f "$out"
+  ts_logged_in
+}
+finish_remote_setup() {   # the parts of tailscale / tailremote that wait for you, done last so nothing else waits
+  inst tailscale && systemctl is-active --quiet tailscaled || return 0
+  if ! ts_logged_in; then
+    printf '\n%s── Remote access: one thing left for you ──%s\n' "$C_Y" "$C_0"
+    ts_login 1800 || return 0
+  fi
+  ts_operator_ok || sudo tailscale set --operator="${USER:-$(id -un)}"
+  if inst tailremote && ! { tr_serve_ok && [[ -z $(tr_net_error) ]]; }; then
+    ( set -eEuo pipefail; tailremote_link 900 ) || true
+  fi
+  return 0
+}
+ts_reminder() {   # loud reminder at the end of a phase while Tailscale is installed but still not logged in
+  inst tailscale || return 0
+  ts_logged_in && return 0
+  printf '\n%s!!! Tailscale is NOT logged in: TailRemote and remote access do not work yet.%s\n' "$C_R" "$C_0"
+  echo "    log in now:  sudo tailscale up --operator=${USER:-$(id -un)} --qr     (or run  $SELF_CMD  again)"
+  notify "Tailscale is NOT logged in" "Run: sudo tailscale up --operator=${USER:-$(id -un)} --qr" critical
+}
+
 probe_tailremote() {
   inst tailremote || { st tailremote missing "not installed"; return; }
-  if ! systemctl --user show-environment &>/dev/null; then st tailremote ok "installed (no user session to check tailremote-host.service)"
-  elif systemctl --user is-enabled --quiet tailremote-host.service && systemctl --user is-active --quiet tailremote-host.service; then
-    st tailremote ok "installed, tailremote-host.service enabled and running"
-  else st tailremote partial "installed, tailremote-host.service is not enabled or not running"; fi
+  if ! systemctl --user show-environment &>/dev/null; then st tailremote ok "installed (no user session to check $TR_UNIT)"; return; fi
+  if ! { systemctl --user is-enabled --quiet $TR_UNIT && systemctl --user is-active --quiet $TR_UNIT; }; then
+    st tailremote partial "installed, $TR_UNIT is not enabled or not running"; return
+  fi
+  ts_logged_in || { st tailremote partial "host running, Tailscale not logged in (LAN / Direct mode only)"; return; }
+  local err dom why=""; err=$(tr_net_error); dom=$(ts_cert_domain)
+  ts_operator_ok || why+=", Tailscale operator not set"
+  [[ -n $dom ]]  || why+=", HTTPS certificates off ($TS_ADMIN_DNS)"
+  if [[ -n $err || -n $why ]] || ! tr_serve_ok; then
+    st tailremote partial "host running, Tailscale Serve not working${err:+: $err}$why"
+  else st tailremote ok "host running, https://$dom:7443"; fi
 }
 
 probe_services() {
@@ -749,12 +1046,44 @@ probe_containers() {
   else st containers missing "portainer and open-webui not found (or docker not reachable without sudo)"; fi
 }
 
+vram_mb() {   # total dedicated graphics memory in MB (AMD: sysfs, NVIDIA: nvidia-smi); 0 = none or unknown
+  local f t=0 v
+  for f in /sys/class/drm/card*/device/mem_info_vram_total; do
+    [[ -r $f ]] || continue; v=$(( $(<"$f") / 1048576 )); (( v >= 1024 )) && t=$(( t + v ))   # skip tiny APU carve-outs
+  done
+  if command -v nvidia-smi >/dev/null; then
+    v=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | awk '{s+=$1} END{print s+0}')
+    t=$(( t + ${v:-0} ))
+  fi
+  echo "$t"
+}
+# Models that fit the GPU: the newest Qwen generation that fits, plus a coding model. Sizes are the Q4 downloads on
+# ollama.com (Dec 2026); a model needs its size plus 2-4 GB for the context. Qwen4 (35B MoE, ~37 GB) needs 40 GB+.
+# Without a usable GPU (older cards on nouveau, Intel graphics) the models run on the CPU, sized by the RAM.
+auto_models() {
+  local v=$(( ($(vram_mb) + 512) / 1024 )) r=$(( (RAM_MB + 512) / 1024 )) c
+  c=$(gpu_class 2>/dev/null || true)
+  [[ $c == nvidia_nouveau || $c == intel ]] && [[ -z $(hybrid_nvidia) ]] && v=0
+  if   (( v >= 40 )); then echo "qwen4"
+  elif (( v >= 24 )); then echo "qwen3.8:27b qwen3-coder:30b"
+  elif (( v >= 20 )); then echo "qwen3.8:27b qwen2.5-coder:14b"
+  elif (( v >= 12 )); then echo "qwen3.5:9b qwen2.5-coder:14b"
+  elif (( v >= 10 )); then echo "qwen3.5:9b qwen2.5-coder:7b"
+  elif (( v >= 6 ));  then echo "qwen3:8b qwen2.5-coder:7b"
+  elif (( v >= 4 ));  then echo "qwen3:4b qwen2.5-coder:3b"
+  elif (( r >= 16 )); then echo "qwen3:8b"      # CPU only from here on
+  elif (( r >= 8 ));  then echo "qwen3:4b"
+  elif (( r >= 4 ));  then echo "qwen3:1.7b"
+  fi                                             # under 4 GB RAM: no model
+}
+models() { if [[ $MODELS == auto ]]; then auto_models; else echo "$MODELS"; fi; }
+
 probe_ollama() {
   command -v ollama >/dev/null || { st ollama missing "ollama is not installed"; return; }
   local have m; local -a miss=()
   have=$(timeout 8 ollama list 2>/dev/null | awk 'NR>1{print $1}')
   if [[ -z $have ]]; then st ollama partial "no models listed (service not running, or none pulled)"; return; fi
-  for m in $MODELS; do grep -qxF "$m" <<<"$have" || grep -qxF "$m:latest" <<<"$have" || miss+=("$m"); done
+  for m in $(models); do grep -qxF "$m" <<<"$have" || grep -qxF "$m:latest" <<<"$have" || miss+=("$m"); done
   if ((${#miss[@]})); then st ollama partial "models not pulled: ${miss[*]}"; else st ollama ok "all listed models are pulled"; fi
 }
 
@@ -852,7 +1181,8 @@ probe_playwright() {
 probe_tailscale() {
   inst tailscale || { st tailscale missing "not installed"; return; }
   systemctl is-enabled --quiet tailscaled || { st tailscale partial "installed, tailscaled not enabled"; return; }
-  if tailscale ip -4 &>/dev/null; then st tailscale ok "logged in ($(tailscale ip -4 2>/dev/null | head -n1))"
+  if tailscale ip -4 &>/dev/null && ! ts_operator_ok; then st tailscale partial "logged in, operator not set (TailRemote needs it)"
+  elif tailscale ip -4 &>/dev/null; then st tailscale ok "logged in ($(tailscale ip -4 2>/dev/null | head -n1))"
   else st tailscale partial "enabled, not logged in (tailscale up)"; fi
 }
 
@@ -895,13 +1225,13 @@ show_scan() {
 }
 
 # dialog menu for one conflict: sets RES[id] (replace|keep) and returns 1 when the step must not run
-resolve_conflict() {
+resolve_conflict() {   # 0 = decided (STEP / ACTION / RES set), 1 = Back
   local id=$1 line k l c; local -a opts=()
   while IFS='|' read -r k l; do [[ -n $k ]] && opts+=("$k" "$l"); done <<<"${PCONF[$id]}"
-  c=$(dlg --title "Conflict: ${TITLE[$id]%%:*}" --cancel-label "Skip step" \
-      --menu "${PINFO[$id]}\n\nWhat should happen?" 16 78 ${#opts[@]} "${opts[@]}") || c=keep
+  c=$(ui_menu "Conflict: ${TITLE[$id]%%:*}" "${PINFO[$id]}\n\nWhat should happen?" "Back" "keep" "${opts[@]}") || return 1
   RES[$id]=$c
-  if [[ $c == keep && $SOFTKEEP != *" $id "* ]]; then KEPT+=("KEEP  $id (conflict: ${PINFO[$id]}; kept as it is)"); return 1; fi
+  if [[ $c == keep && $SOFTKEEP != *" $id "* ]]; then KEPT+=("KEEP  $id (conflict: ${PINFO[$id]}; kept as it is)"); STEP[$id]=off; return 0; fi
+  ACTION[$id]=install
   return 0
 }
 
@@ -916,17 +1246,33 @@ existing_flow() {
     [[ ${NOWANT[$id]:-0} == 1 ]] && def=off
     STEP[$id]=$def
   done
-  if (( ! YES )); then
+  # step list -> one menu per conflict; Back on a conflict returns to the step list, Back on the list = quit
+  local stage=1 back; local -A SAVED=()
+  for id in "${SEL_ORDER[@]}"; do SAVED[$id]=${STEP[$id]}; done
+  while (( ! YES )); do
+    if (( stage == 1 )); then
+      for id in "${SEL_ORDER[@]}"; do STEP[$id]=${SAVED[$id]}; done
+      KEPT=(); ACTION=(); RES=(); args=()
+      for id in "${SEL_ORDER[@]}"; do
+        lbl=$(printf 'p%s %s  %s' "$(phase_of "$id")" "$(state_tag "${PST[$id]}")" "${PINFO[$id]}")
+        args+=("$id" "${lbl:0:64}" "${STEP[$id]}")
+      done
+      out=$(ui_check "Existing system: what should run?" \
+          "ok = already there (tick = update/reinstall)   missing/partial = install   CONFLICT = you decide next" "Quit" "${args[@]}") \
+        || { ui_yesno "Quit" "Quit without changing anything?" "Quit" "Back" defaultno && exit 0; continue; }
+      for id in "${SEL_ORDER[@]}"; do STEP[$id]=off; done
+      while read -r k; do [[ -n $k ]] && STEP[$k]=on; done <<<"$out"
+      for id in "${SEL_ORDER[@]}"; do SAVED[$id]=${STEP[$id]}; done   # Back from a conflict shows these ticks again
+      stage=2
+    fi
+    back=0
     for id in "${SEL_ORDER[@]}"; do
-      lbl=$(printf 'p%s %s  %s' "$(phase_of "$id")" "$(state_tag "${PST[$id]}")" "${PINFO[$id]}")
-      args+=("$id" "${lbl:0:64}" "${STEP[$id]}")
+      [[ ${STEP[$id]} == on && ${PST[$id]} == conflict ]] || continue
+      resolve_conflict "$id" || { back=1; break; }
     done
-    out=$(dlg --separate-output --title "Existing system: what should run?" --cancel-label "Quit" \
-        --checklist "ok = already there (select = update/reinstall)   missing/partial = install   CONFLICT = you decide next" \
-        24 80 15 "${args[@]}") || exit 0
-    for id in "${SEL_ORDER[@]}"; do STEP[$id]=off; done
-    while read -r k; do [[ -n $k ]] && STEP[$k]=on; done <<<"$out"
-  fi
+    (( back )) && { stage=1; continue; }
+    break
+  done
   for id in "${SEL_ORDER[@]}"; do
     s=${PST[$id]}
     if [[ ${STEP[$id]} != on ]]; then
@@ -941,8 +1287,7 @@ existing_flow() {
           RES[$id]=keep
           if [[ $SOFTKEEP == *" $id "* ]]; then ACTION[$id]=install
           else STEP[$id]=off; KEPT+=("KEEP  $id (conflict skipped, run without --yes to decide: ${PINFO[$id]})"); fi
-        else resolve_conflict "$id" && ACTION[$id]=install || STEP[$id]=off
-        fi ;;
+        fi ;;                       # without --yes the conflict menus above decided (ACTION or STEP off)
       *) ACTION[$id]=install ;;
     esac
   done
@@ -971,7 +1316,7 @@ existing_flow() {
     done <<<"$SVC_LIST"
     if [[ -z $data ]]; then dep_off services "nothing to enable"
     elif (( YES )); then dep_off services "no archinstall choices on this system: run without --yes to pick services"
-    else pick "Services to enable and start now (nothing is pre-selected)" "$data" SVC || STEP[services]=off
+    else pick "Services to enable and start now (nothing is pre-selected)" "$data" SVC "Skip" || STEP[services]=off
     fi
   fi
   # ~/.config/caelestia/hypr-user.lua holds your layouts, monitors and the hooks of other steps (keybind-menu loader,
@@ -980,7 +1325,7 @@ existing_flow() {
   if [[ ${STEP[caelestia]} == on ]]; then
     if [[ ! -e $HOME/.config/caelestia/hypr-user.lua ]]; then WRITE_HYPR=1
     elif (( ! YES )); then
-      out=$(dlg --title "hypr-user.lua" --menu "~/.config/caelestia/hypr-user.lua already exists.\n\nReplacing it drops the lines other steps added (keybind-menu loader, blueman applet, FlightDeck)." 14 78 2 \
+      out=$(ui_menu "hypr-user.lua" "~/.config/caelestia/hypr-user.lua already exists.\n\nReplacing it drops the lines other steps added (keybind-menu loader, blueman applet, FlightDeck)." "Keep" "keep" \
           keep    "Keep my file (recommended)" \
           replace "Replace it with this script's version (a backup is made)") || out=keep
       [[ $out == replace ]] && WRITE_HYPR=1
@@ -992,11 +1337,21 @@ existing_flow() {
 WRITE_HYPR=0
 # Phase 2 (background) never asks: it loads the decisions phase 1 saved. Run on its own (no plan) it asks like phase 1.
 save_plan() {
-  declare -p STEP ACTION RES GSEL SVC MODELS GPU_VENDOR GPU_LEGACY WRITE_HYPR 2>/dev/null > "$PLAN_FILE" || true
+  declare -p STEP ACTION RES GSEL SVC MODELS GPU_VENDOR GPU_LEGACY GPU_CLASS WRITE_HYPR BG 2>/dev/null > "$PLAN_FILE" || true
 }
 load_plan() { source "$PLAN_FILE"; }
 USE_PLAN=0
 if [[ $PHASE == 2 && -f $PLAN_FILE ]]; then load_plan; USE_PLAN=1; echo "Phase 2: using the decisions saved by phase 1."; fi
+# where phase 2 runs: this terminal (default) or the background. Asked once, 10 s, no answer = this terminal.
+if [[ $PHASE == both && -z $BG ]] && (( ! BACKGROUND )); then
+  BG=0
+  if (( ! YES )); then
+    ui_yesno "Phase 2" "Phase 1 builds a usable desktop (drivers, Caelestia, browser, office, Tailscale, TailRemote).\nPhase 2 then installs the rest (long downloads and builds).\n\nWhere should phase 2 run?\n  This terminal: right after phase 1, you see everything (default; chosen in 10 seconds).\n  Background: you keep working; a notification comes when it is done." \
+      "This terminal" "Background" "" 10
+    [[ $? == 1 ]] && BG=1
+  fi
+  echo "Phase 2 will run $( (( BG )) && echo "in the background" || echo "in this terminal, right after phase 1")."
+fi
 if (( ! USE_PLAN )); then
 if (( EXISTING )); then
   existing_flow
@@ -1009,16 +1364,33 @@ if (( AUTO )); then
   fi
   (( EXISTING )) || { [[ ${STEP[caelestia]} == on ]] && WRITE_HYPR=1; }
 else
-  (( EXISTING )) || pick "Post-install steps: phase 1 (desktop essentials) runs first, phase 2 (long downloads/builds) in the background" "$STEP_LIST" STEP || exit 0
-  if [[ ${STEP[gpu]} == on || ${STEP[ollamapkg]} == on ]]; then choose_gpu || { STEP[gpu]=off; STEP[ollamapkg]=off; }; fi
-  # with the choices file the services come from archinstall (no second menu)
-  if [[ ${STEP[services]} == on && ! -f $CHOICES ]]; then pick "Services to enable and start now" "$SVC_LIST" SVC || exit 0; fi
-  if [[ ${STEP[caelestia]} == on ]] && (( ! EXISTING )); then
-    dialog --yesno "Write ~/.config/caelestia/hypr-user.lua (your keyboard layouts, monitors, workspaces)?\n\nAn existing file is backed up." 10 64 >/dev/tty && WRITE_HYPR=1
-  fi
-  if [[ ${STEP[ollama]} == on ]]; then
-    MODELS=$(dlg --title "Ollama models" --inputbox "Models to pull (space-separated):" 8 60 "$MODELS") || exit 0
-  fi
+  # a wizard: Back returns to the previous question (Back on the first one = quit)
+  stage=1 dir=1
+  while (( stage <= 5 )); do
+    case $stage in
+      1) if (( ! EXISTING )); then
+           pick "Post-install steps: phase 1 (usable desktop) first, then phase 2 (long downloads/builds)" "$STEP_LIST" STEP "Quit" \
+             || { ui_yesno "Quit" "Quit the post-install?" "Quit" "Back" defaultno && exit 0; continue; }
+         fi ;;
+      2) if [[ ${STEP[gpu]} == on || ${STEP[ollamapkg]} == on ]]; then
+           choose_gpu || { stage=1; dir=-1; continue; }
+           (( GPU_SKIP )) && { STEP[gpu]=off; STEP[ollamapkg]=off; }
+         elif (( dir < 0 )); then stage=1; continue; fi ;;
+      3) if [[ ${STEP[services]} == on && ! -f $CHOICES ]]; then   # with the choices file archinstall decided
+           pick "Services to enable and start now" "$SVC_LIST" SVC || { stage=2; dir=-1; continue; }
+         elif (( dir < 0 )); then stage=2; continue; fi ;;
+      4) if [[ ${STEP[caelestia]} == on ]] && (( ! EXISTING )); then
+           c=$(ui_menu "hypr-user.lua" "Write ~/.config/caelestia/hypr-user.lua (your keyboard layouts, monitors, workspaces)?\nAn existing file is backed up." "Back" "yes" \
+                 yes "Yes, write it" no "No, leave it") || { stage=3; dir=-1; continue; }
+           WRITE_HYPR=0; [[ $c == yes ]] && WRITE_HYPR=1
+         elif (( dir < 0 )); then stage=3; continue; fi ;;
+      5) if [[ ${STEP[ollama]} == on ]]; then
+           MODELS=$(ui_input "Ollama models" "Models to pull (space-separated tags), or  auto  = chosen by your graphics memory\n(auto here: $(auto_models | tr '\n' ' '))" "$MODELS") \
+             || { stage=4; dir=-1; continue; }
+         elif (( dir < 0 )); then stage=4; continue; fi ;;
+    esac
+    stage=$((stage + 1)); dir=1
+  done
 fi
 clear
 [[ $PHASE == 2 ]] || save_plan        # phase 2 (started by phase 1 or later by hand) reads this
@@ -1146,10 +1518,12 @@ step_gpu() {
   for k in "${!GSEL[@]}"; do [[ ${GSEL[$k]} == on && ! $k =~ ^(ollama|rocm) ]] && pk+=("$k"); done
   ((${#pk[@]})) || { echo "No GPU packages selected."; return 0; }
   yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" "${pk[@]}"
-  if [[ ${GPU_VENDOR:-} == nvidia ]]; then
+  if [[ ${GPU_CLASS:-} == nvidia || ${GPU_CLASS:-} == nvidia_legacy ]] || [[ -n ${GSEL[nvidia-prime]:-} && ${GSEL[nvidia-prime]} == on ]]; then
     printf 'options nvidia_drm modeset=1 fbdev=1\n' | sudo tee /etc/modprobe.d/nvidia.conf >/dev/null
     echo "NVIDIA: reboot before using the driver (the Hyprland session needs it loaded)."
+    [[ -n ${GSEL[nvidia-prime]:-} ]] && echo "Second GPU: start an app on it with  prime-run APP"
   fi
+  [[ ${GPU_CLASS:-} == nvidia_nouveau ]] && echo "Older NVIDIA card: nouveau (Mesa) drives it; there is no NVIDIA driver for it on current kernels."
   echo "GPU family: ${GPU_VENDOR:-?}"
 }
 
@@ -1187,6 +1561,21 @@ ensure_qt_backend() {
   sudo pacman -S --needed --noconfirm qt6-multimedia-ffmpeg
 }
 
+step_deferred() {
+  # what archinstall left for after the first login (its "defer" option): VMs, Docker, gaming, big GUI tools
+  local -a pk=(); local p u g
+  mapfile -t pk < <(deferred_pkgs)
+  ((${#pk[@]})) || { echo "Nothing was deferred by archinstall."; return 0; }
+  yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" "${pk[@]}"
+  # the services you chose for them in archinstall could not be enabled then (not installed yet)
+  for u in $(sed -n 's/^svc=//p' "$CHOICES"); do
+    case $u in docker|libvirtd) systemctl cat "$u" &>/dev/null && svc_run enable "$u" ;; esac
+  done
+  # and the groups that came with them
+  for g in docker libvirt; do getent group "$g" >/dev/null && sudo usermod -aG "$g" "$USER"; done
+  echo "Deferred packages installed. Group changes (docker, libvirt) take effect at your next login."
+}
+
 step_essentials() {
   # what a desktop needs on day one: web browser, office suite, desktop notifications
   local p
@@ -1196,25 +1585,69 @@ step_essentials() {
 }
 
 step_tailremote() {
-  # TailRemote: low-latency remote desktop built on Tailscale (the Tailscale daemon itself is the tailscale step, phase 2)
+  # TailRemote (LewisOrton/tailremote): remote desktop in any browser (phone included) over Tailscale. Runs right after
+  # the tailscale step: see the helpers above probe_tailremote for what "tailscale serve" needs.
   yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" tailremote
   command -v tailremote >/dev/null || inst tailremote || { echo "tailremote was not installed."; exit 1; }
   # the host service: a systemd USER unit, so it needs your session (systemctl --user)
-  local u=tailremote-host.service
   if ! systemctl --user show-environment &>/dev/null; then
-    echo "No systemd user session here: log in to Hyprland and run archpost.sh again, it enables $u then."
+    echo "No systemd user session here: log in to Hyprland and run  $SELF_CMD  again, it enables $TR_UNIT then."
     exit 75
   fi
   systemctl --user daemon-reload
-  if ! systemctl --user cat "$u" &>/dev/null; then
-    echo "   warning: $u does not exist: the tailremote package did not install it."
-  elif ! timeout 60 systemctl --user enable --now "$u"; then
-    echo "   warning: could not enable and start $u; trying to enable it only"
-    timeout 60 systemctl --user enable "$u" || { echo "Could not enable $u."; exit 1; }
-    echo "   journal of $u:"; journalctl --user -u "$u" -n 12 --no-pager 2>&1 | sed 's/^/     /' || true
-    echo "   (it starts at the next login; it probably needs Tailscale logged in first: the tailscale step of phase 2)"
+  systemctl --user cat $TR_UNIT &>/dev/null || { echo "$TR_UNIT does not exist: the tailremote package did not install it."; exit 1; }
+  # screen capture needs the Wayland session in the user manager's environment (normally there already under Hyprland)
+  if ! systemctl --user show-environment | grep -q '^WAYLAND_DISPLAY='; then
+    echo "   importing WAYLAND_DISPLAY / HYPRLAND_INSTANCE_SIGNATURE into the systemd user environment"
+    dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE PATH 2>/dev/null \
+      || systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE PATH 2>/dev/null || true
   fi
-  echo "TailRemote installed: run  tailremote  (needs Tailscale logged in: the tailscale step does that)"
+  timeout 60 systemctl --user enable $TR_UNIT
+  # ufw (only when it is active): let the tailnet in
+  if systemctl is-active --quiet ufw 2>/dev/null; then sudo ufw allow in on tailscale0 >/dev/null || echo "   warning: ufw rule for tailscale0 failed"; fi
+
+  if ! ts_logged_in; then
+    echo "Tailscale is not logged in yet: TailRemote is installed; it is connected at the end, when you log in."
+    exit 76
+  fi
+  tailremote_link 180
+}
+
+tailremote_link() {   # tailremote_link HTTPS_WAIT_S: operator, HTTPS certificates, Serve on :7443 (run in a subshell: it exits)
+  local me=${USER:-$(id -un)} dom i tries=$(( ${1:-180} / 10 ))
+  ts_operator_ok || { echo "   Tailscale operator -> $me (the host runs as you and calls tailscale serve)"; sudo tailscale set --operator="$me"; }
+  dom=$(ts_cert_domain)
+  if [[ -z $dom ]]; then
+    echo "HTTPS certificates are OFF for your tailnet, so TailRemote cannot publish https://<host>.ts.net:7443."
+    echo "  Open  $TS_ADMIN_DNS  (any browser, phone too): enable MagicDNS, then 'Enable HTTPS' under HTTPS Certificates."
+    echo "  Waiting up to $(( tries / 6 )) minutes ..."
+    [[ -n ${WAYLAND_DISPLAY:-} ]] && command -v xdg-open >/dev/null && { setsid xdg-open "$TS_ADMIN_DNS" &>/dev/null & }
+    notify "TailRemote: enable HTTPS in Tailscale" "$TS_ADMIN_DNS : MagicDNS on, then Enable HTTPS" critical
+    notify_waiting "Tailscale admin console, DNS page: Enable HTTPS (for TailRemote)" 60
+    for i in $(seq 1 "$tries"); do sleep 10; dom=$(ts_cert_domain); [[ -n $dom ]] && break; done
+    notify_done
+    [[ -n $dom ]] || { echo "HTTPS certificates are still off: you are asked again at the end (or run  $SELF_CMD  again)."; exit 76; }
+    echo "   HTTPS certificates are on: $dom"
+  fi
+
+  # (re)start the host so it sets up Serve now that everything is in place, then check it
+  if ! timeout 60 systemctl --user restart $TR_UNIT; then
+    echo "$TR_UNIT did not start. Journal:"; journalctl --user -u $TR_UNIT -n 20 --no-pager 2>&1 | sed 's/^/     /' || true
+    exit 1
+  fi
+  for i in {1..20}; do sleep 2; tr_serve_ok && [[ -z $(tr_net_error) ]] && break; done
+  if ! tr_serve_ok || [[ -n $(tr_net_error) ]]; then
+    echo "TailRemote is running but Tailscale Serve is not set up. tailremote status:"
+    tailremote status 2>&1 | sed 's/^/     /' || true
+    echo "   journal of $TR_UNIT:"; journalctl --user -u $TR_UNIT -n 20 --no-pager 2>&1 | sed 's/^/     /' || true
+    echo "   test by hand:  tailscale serve --bg --https=7443 http://127.0.0.1:7442   (prints the real error), then"
+    echo "                  tailscale serve reset; systemctl --user restart $TR_UNIT"
+    exit 1
+  fi
+  tailremote status 2>/dev/null | grep -E '^(Status|GPU/Enc|Env|Subsystems):' | sed 's/^/   /' || true
+  echo "TailRemote ready: https://$dom:7443"
+  echo "   phone: Tailscale app on the same tailnet, then open that link (or scan the QR code: run  tailremote)."
+  echo "   do not run 'tailremote up' while the service runs (port 7442 is taken: 'Failed to start HTTP server')."
 }
 
 ensure_wallpaper() {
@@ -1249,14 +1682,17 @@ step_ollamagpu() {
   local V=${GPU_VENDOR:-}
   [[ -n $V ]] || V=$(cat "$GPU_STATE" 2>/dev/null || true)
   [[ -n $V ]] || { V=$(detect_gpu); [[ $V == amd ]] && V=radeon; }
-  echo "GPU family: ${V:-unknown}"
+  local C=${GPU_CLASS:-}; [[ -n $C ]] || C=$(gpu_class 2>/dev/null || true)
+  case $C in radeon_legacy) V=vulkan ;; nvidia_nouveau) V=cpu ;; esac
+  [[ $(hybrid_nvidia) == open ]] && V=nvidia
+  echo "GPU family: ${V:-unknown} (${C:-?})"
   id ollama &>/dev/null || { echo "No ollama user: run the graphics step first (it installs the Ollama backend)."; exit 1; }
   [[ $V == radeon ]] && ollama_backend_fix
   # the service runs as user "ollama", NOT as you: it needs render+video for /dev/dri (and /dev/kfd on AMD)
   sudo usermod -aG render,video ollama
   sudo mkdir -p /etc/systemd/system/ollama.service.d
   local conf='[Service]\nSupplementaryGroups=render video\n'
-  if [[ $V == intel ]]; then
+  if [[ $V == intel || $V == vulkan ]]; then
     # Vulkan backend must be switched on; remove any OLLAMA_VULKAN=false left in other drop-ins
     sudo sed -i '/OLLAMA_VULKAN/d' /etc/systemd/system/ollama.service.d/*.conf 2>/dev/null || true
     conf+='Environment="OLLAMA_VULKAN=1"\n'
@@ -1282,7 +1718,9 @@ step_ollamagpu() {
       nvidia-smi -L 2>&1 || echo "nvidia-smi failed: reboot after the driver install, then re-run this step."
       echo "--- Ollama discovery log"
       journalctl -u ollama -b --no-pager | grep -iE 'cuda|gpu|inference compute|nvidia|library' | tail -15 || true ;;
-    intel)
+    cpu)
+      echo "This GPU has no compute driver (older NVIDIA on nouveau): Ollama runs on the CPU." ;;
+    intel|vulkan)
       echo "--- Ollama discovery log (Vulkan)"
       journalctl -u ollama -b --no-pager | grep -iE 'vulkan|gpu|inference compute|library' | tail -15 || true ;;
     *) echo "GPU family unknown: no vendor-specific checks." ;;
@@ -1487,13 +1925,14 @@ step_ollama() {
   systemctl is-active --quiet ollama || sudo systemctl enable --now ollama
   local i m first=""
   for i in {1..30}; do curl -fs http://127.0.0.1:11434 >/dev/null && break; sleep 1; done
-  for m in $MODELS; do ollama pull "$m"; [[ -n $first ]] || first=$m; done
+  local list; list=$(models)
+  echo "Graphics memory: $(( $(vram_mb) / 1024 )) GB, RAM: $(( RAM_MB / 1024 )) GB -> models: ${list:-none (too little memory)}"
+  for m in $list; do ollama pull "$m"; [[ -n $first ]] || first=$m; done
   if [[ -n $first ]]; then
     echo "--- loading $first to check GPU use (PROCESSOR column should say GPU)"
     ollama run "$first" "Reply with OK" >/dev/null || true
     ollama ps
-    echo "Note: big models (qwen3-coder is ~19 GB) cannot fit fully into 16 GB VRAM, so a GPU/CPU split is normal there."
-    echo "      A 9B model should show 100% GPU."
+    echo "The models were chosen to fit the graphics memory, so they should show 100% GPU (CPU on cards without a compute driver)."
   fi
 }
 
@@ -1754,7 +2193,7 @@ step_tailscale() {
   # has no modules on disk, "tun" cannot load and tailscaled dies at once (start-limit-hit). Only a reboot helps.
   if ! sudo modprobe tun 2>/dev/null && [[ ! -e /dev/net/tun ]]; then
     echo "The tun module cannot be loaded: the running kernel ($(uname -r)) was replaced by an update."
-    echo "tailscaled is enabled. Reboot, then run archpost.sh again: it continues here with the login (tailscale up)."
+    echo "tailscaled is enabled. Reboot, then run  $SELF_CMD  again: it continues here with the login (tailscale up)."
     exit 75
   fi
   sudo systemctl reset-failed tailscaled 2>/dev/null || true
@@ -1763,27 +2202,18 @@ step_tailscale() {
   for i in {1..20}; do [[ -S /var/run/tailscale/tailscaled.sock ]] && break; sleep 0.5; done
   if tailscale ip -4 &>/dev/null; then
     echo "Tailscale is already logged in: $(tailscale ip -4 | head -n1)"
-  else
-    echo "Open the login URL printed below in your browser ..."
-    if (( BACKGROUND )); then
-      # no terminal: the login URL goes to a desktop notification and the log
-      local out pid url=""; out=$(mktemp)
-      ( timeout 900 sudo tailscale up --operator="${USER:-$(id -un)}" >"$out" 2>&1 ) & pid=$!
-      for i in $(seq 1 45); do
-        url=$(grep -o 'https://login\.tailscale\.com/[^[:space:]]*' "$out" | head -n1 || true)
-        [[ -n $url ]] && break
-        kill -0 "$pid" 2>/dev/null || break
-        sleep 2
-      done
-      if [[ -n $url ]]; then echo "Tailscale login: $url"; notify "Tailscale: log in" "$url" critical; fi
-      wait "$pid" || true; rm -f "$out"
-    else
-      notify_waiting "Tailscale login: open the URL printed in the terminal" 5
-      timeout 600 sudo tailscale up --operator="${USER:-$(id -un)}"   # --operator: later "tailscale ..." needs no sudo
-      notify_done
-    fi
+  elif ! ts_login 180; then
+    echo "Tailscale is NOT logged in yet. The other steps go on; the login is asked again at the end."
+    exit 76
   fi
   tailscale ip -4 &>/dev/null || { echo "Tailscale is not logged in."; exit 1; }
+  # an earlier login (or one made by hand) may lack --operator: TailRemote's host needs it for "tailscale serve"
+  ts_operator_ok || sudo tailscale set --operator="${USER:-$(id -un)}"
+  [[ -n $(ts_cert_domain) ]] || echo "   note: HTTPS certificates are off ($TS_ADMIN_DNS); the tailremote step needs them on."
+  # TailRemote already installed (earlier run): restart its host so it retries Serve with the new login
+  if inst tailremote && systemctl --user is-active --quiet $TR_UNIT 2>/dev/null; then
+    systemctl --user restart $TR_UNIT || true
+  fi
   echo "Tailscale up: $(tailscale ip -4 | head -n1)"
 }
 
@@ -1853,7 +2283,7 @@ step_plugins() {
   # the shell can only be (re)started inside the Hyprland session
   if [[ -z ${WAYLAND_DISPLAY:-} ]]; then
     echo "Not inside the Hyprland session: the plugins build is installed, the shell was not reloaded."
-    echo "Log in to Hyprland and run archpost.sh again: it continues here (shell reload and colour scheme)."
+    echo "Log in to Hyprland and run  $SELF_CMD  again: it continues here (shell reload and colour scheme)."
     exit 75
   fi
   # load the new shell right away: stop the old one, then start the new one detached
@@ -1899,10 +2329,45 @@ fix_opencode() {
   ( cd "$HOME" && opencode ) || true
 }
 
+term_run() {   # term_run TITLE COMMAND...: run a command in a new terminal window and wait until it is closed
+  local t
+  for t in kitty foot alacritty; do command -v "$t" >/dev/null && break; t=""; done
+  [[ -n $t ]] || return 1
+  case $t in
+    kitty) kitty --title "$1" "${@:2}" ;;
+    foot)  foot --title "$1" "${@:2}" ;;
+    *)     alacritty --title "$1" -e "${@:2}" ;;
+  esac
+}
+fail_menu_gui() {   # the failure menu as a window (works for a background phase 2 too); same return codes
+  local c rc log=$LOGDIR/${CUR_ID:-step}.log
+  local UI_TIMEOUT=$FAIL_WAIT        # only for this menu (dynamic scope)
+  while true; do
+    c=$(ui_menu "Step failed" "Step failed: $CUR\n\nLog: $log$( [[ -n $FAIL_WAIT ]] && echo "\nNo answer in $(( FAIL_WAIT / 60 )) min = skip this step")" "Abort" "retry" \
+        retry    "Retry the step" \
+        log      "Show the log" \
+        shell    "Open a shell (terminal window) to fix it" \
+        opencode "opencode: AI help in a terminal window" \
+        skip     "Skip this step"); rc=$?
+    (( rc == 5 )) && { echo " (no answer: skipping this step)"; return 1; }
+    if (( rc )); then   # Abort button or Esc: make sure
+      ui_yesno "Abort" "Stop the post-install here?\nFinished steps stay done; run  $SELF_CMD  again to continue later." "Stop" "Back" defaultno && return 2
+      continue
+    fi
+    case $c in
+      retry) return 0 ;;
+      skip)  return 1 ;;
+      log)   ui_text "Log: $CUR" "$log" ;;
+      shell) term_run "archpost fix" bash -c 'cd ~; echo "Fix the problem, then close this window (or type exit)."; exec bash -i' || fix_shell ;;
+      opencode) term_run "archpost opencode" bash -c 'export PATH="$HOME/.opencode/bin:$PATH"; cd ~; echo "Ask: the post-install step failed, read the log and fix it."; opencode' || fix_opencode ;;
+    esac
+  done
+}
 fail_menu() {  # 0 retry, 1 skip, 2 abort
   local c rc
   printf '\n%s!!! STEP FAILED: %s%s\n' "$C_R" "$CUR" "$C_0"
-  notify_waiting "Step failed: $CUR. Decide in the terminal${FAIL_WAIT:+ (no answer in $(( FAIL_WAIT >= 60 ? FAIL_WAIT / 60 : FAIL_WAIT )) $( (( FAIL_WAIT >= 60 )) && echo min || echo s) = skip)}${BACKGROUND:+; bash ~/archpost.sh --attach}" "$((BACKGROUND ? 0 : 5))"
+  if (( UI_GUI )); then notify "archpost: $CUR failed" "Decide in the window that opened" critical; fail_menu_gui; return; fi
+  notify_waiting "Step failed: $CUR. Decide in the terminal${FAIL_WAIT:+ (no answer in $(( FAIL_WAIT >= 60 ? FAIL_WAIT / 60 : FAIL_WAIT )) $( (( FAIL_WAIT >= 60 )) && echo min || echo s) = skip)}$( ((BACKGROUND)) && printf '; %s --attach' "$SELF_CMD")" "$((BACKGROUND ? 0 : 5))"
   while true; do
     printf '\n  [r] retry   [s] shell   [o] opencode (AI help)   [k] skip step   [a] abort\n  choose (Enter = retry): '
     if [[ -n $FAIL_WAIT ]]; then
@@ -1928,7 +2393,7 @@ run_steps() {
   for id in "${RUN_ORDER[@]}"; do [[ ${STEP[$id]} == on ]] && total=$((total + 1)); done
   for id in "${RUN_ORDER[@]}"; do
     [[ ${STEP[$id]} == on ]] || continue
-    n=$((n + 1)); CUR=${TITLE[$id]}
+    n=$((n + 1)); CUR=${TITLE[$id]}; CUR_ID=$id
     (( BACKGROUND )) && status_set "running: $id ($n/$total)"
     while true; do
       printf '\n%s══════════════════════════════════════════════════════════════════════\n' "$C_B"
@@ -1941,15 +2406,20 @@ run_steps() {
       else rc=1; echo "No internet connection." | tee -a "$LOGDIR/$id.log"; fi
       STEP_SECS[$id]=$(( ${STEP_SECS[$id]:-0} + SECONDS - t0 ))
       if ((rc == 0)); then echo "$id" >> "$STATE"; RESULT+=("OK    $id"); STEP_RES[$id]=OK; printf '%s✔ done: %s%s\n' "$C_G" "$CUR" "$C_0"; break; fi
+      if ((rc == 76)); then
+        STEP_RES[$id]=PENDING
+        RESULT+=("PENDING $id: waits for you (Tailscale login / HTTPS certificates): finished at the end of this run")
+        printf '%s↻ %s: waits for you, finished at the end of this run%s\n' "$C_Y" "$CUR" "$C_0"; break
+      fi
       if ((rc == 75)); then
         STEP_RES[$id]=PENDING
-        RESULT+=("PENDING $id (reboot or Hyprland session needed, then run archpost.sh again)")
+        RESULT+=("PENDING $id (reboot or Hyprland session needed, then run  $SELF_CMD  again)")
         printf '%s↻ %s: pending (reboot or Hyprland session needed first)%s\n' "$C_Y" "$CUR" "$C_0"; break
       fi
-      if (( BACKGROUND )) && [[ ! -t 0 ]]; then
+      if (( BACKGROUND )) && [[ ! -t 0 ]] && (( ! UI_GUI )); then
         # no terminal, so no menu: note it, tell you, go on with the next step
         STEP_RES[$id]=FAILED; RESULT+=("FAIL  $id (see $P2_LOG)"); printf '%s✘ failed: %s%s\n' "$C_R" "$CUR" "$C_0"
-        notify "archpost: $CUR failed" "Details: $P2_LOG   Retry later: bash ~/archpost.sh" critical
+        notify "archpost: $CUR failed" "Details: $P2_LOG   Retry later: $SELF_CMD" critical
         break
       fi
       fail_menu; act=$?
@@ -1977,17 +2447,24 @@ start_phase2() {   # 0 = started in the background, 1 = nothing to do, 2 = canno
   local -a cmd=(bash "$SELF" --phase 2 --background --plan "$PLAN_FILE") pre=(nice -n 10 ionice -c3)
   for id in "${ORDER2[@]}"; do [[ ${STEP[$id]} == on ]] && n2=$((n2 + 1)); done
   (( n2 )) || return 1
-  # a detached process has no terminal and cannot ask for the sudo password: passwordless sudo until phase 2 is done
-  # (the installer's temporary rule when it exists, otherwise our own; both are removed when phase 2 ends)
-  if ! sudo -n test -f /etc/sudoers.d/99-installer-tmp 2>/dev/null; then
-    if printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$me" | sudo tee /etc/sudoers.d/99-archpost-phase2 >/dev/null \
-       && sudo chmod 440 /etc/sudoers.d/99-archpost-phase2 \
-       && sudo visudo -cf /etc/sudoers.d/99-archpost-phase2 >/dev/null; then
+  # A detached process has no terminal, so it cannot ask for the sudo password: sudo must work without one BEFORE phase 2
+  # leaves this terminal. "sudo -n -k" ignores the password cached here, so it only succeeds when a NOPASSWD rule is really
+  # in effect (the installer's temporary rule, or ours). Ours is called zz-... because sudoers files are read in name
+  # order and the LAST matching rule wins: a later "%wheel ALL=(ALL) ALL" (Omarchy and friends) would ask again.
+  if ! sudo -n -k true 2>/dev/null; then
+    if ! sudo -n true 2>/dev/null; then
+      notify_waiting "the sudo password is asked in the terminal (for phase 2)" 5
+      sudo -v || { notify_done; echo "No sudo password: phase 2 runs here, in this terminal."; return 2; }
+      notify_done
+    fi
+    if printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$me" | sudo tee "$P2_SUDO" >/dev/null \
+       && sudo chmod 440 "$P2_SUDO" && sudo visudo -cf "$P2_SUDO" >/dev/null && sudo -n -k true 2>/dev/null; then
       # safety net: whatever happens to phase 2, the rule is gone after 8 hours
-      sudo systemd-run --on-active=8h --unit=archpost-sudo-cleanup rm -f /etc/sudoers.d/99-archpost-phase2 >/dev/null 2>&1 || true
+      sudo systemd-run --on-active=8h --unit="archpost-sudo-cleanup-$$" rm -f "$P2_SUDO" /etc/sudoers.d/99-archpost-phase2 >/dev/null 2>&1 || true
     else
-      sudo rm -f /etc/sudoers.d/99-archpost-phase2
-      echo "Could not set up passwordless sudo for a background run."; return 2
+      sudo rm -f "$P2_SUDO"
+      echo "Passwordless sudo for a background run does not take effect (another sudoers rule overrides it):"
+      echo "phase 2 runs here, in this terminal."; return 2
     fi
   fi
   : > "$P2_LOG"; status_set "starting ($n2 steps)"
@@ -2024,7 +2501,7 @@ finish_background() {
   pend=$(printf '%s\n' "${RESULT[@]}" | grep -c '^PENDING' || true)
   status_set "finished: $ok done, $fail failed, $pend pending (log: $P2_LOG)"
   if (( fail || pend )); then
-    notify "archpost: phase 2 finished" "$ok done, $fail failed, $pend pending. Report: bash ~/archpost.sh --report" critical
+    notify "archpost: phase 2 finished" "$ok done, $fail failed, $pend pending. Report: $SELF_CMD --report" critical
   else
     notify "archpost: everything is installed" "Phase 2 finished: $ok step(s) done."
   fi
@@ -2034,29 +2511,94 @@ finish_background() {
   fi
 }
 
+# ── speed ──
+ensure_build_speed() {   # same settings archinstall writes: parallel AUR builds (limited by RAM), no LTO, no compression
+  local f=/etc/makepkg.conf.d/zz-archinstall-speed.conf
+  sudo sed -i -E 's/^#ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
+  [[ -f $f ]] && return 0
+  sudo mkdir -p /etc/makepkg.conf.d
+  sudo tee "$f" >/dev/null <<'MK'
+# archinstall: faster AUR builds (sourced by makepkg after /etc/makepkg.conf)
+# one compile job per core, but at most one per 1.5 GB of RAM: C++ builds (quickshell, Qt) run out of memory otherwise
+_ram_mb=$(awk '/^MemTotal/{print int($2/1024)}' /proc/meminfo)
+_jobs=$(( _ram_mb / 1536 )); (( _jobs < 1 )) && _jobs=1; (( _jobs > $(nproc) )) && _jobs=$(nproc)
+MAKEFLAGS="--jobs=$_jobs"
+export CMAKE_BUILD_PARALLEL_LEVEL=$_jobs CARGO_BUILD_JOBS=$_jobs
+unset _ram_mb _jobs
+OPTIONS=("${OPTIONS[@]/#lto/!lto}")        # link-time optimisation doubles build times
+OPTIONS=("${OPTIONS[@]/#debug/!debug}")    # no -debug split packages
+PKGEXT='.pkg.tar'                          # do not compress packages built here (they are installed right away)
+MK
+  echo "AUR builds: $(bash -c "source $f; echo \$MAKEFLAGS") (makepkg.conf.d)"
+}
+
+# Repo packages of the coming steps are downloaded in the background (curl, straight into pacman's cache) while the
+# CPU-bound steps run (Caelestia builds), phase 1 first, then phase 2. pacman then finds them in its cache.
+# Only complete files are moved into the cache; anything missing is simply downloaded by pacman itself.
+prefetch_names() {
+  local k
+  _pf_on() { [[ ${STEP[$1]:-off} == on ]]; }
+  if _pf_on gpu; then for k in "${!GSEL[@]}"; do [[ ${GSEL[$k]} == on && ! $k =~ ^(ollama|rocm) ]] && echo "$k"; done; fi
+  _pf_on snapper    && echo snapper
+  _pf_on keybinds   && printf '%s\n' lua wofi wtype
+  _pf_on bluetooth  && printf '%s\n' bluez bluez-utils blueman
+  _pf_on essentials && printf '%s\n' firefox $OFFICE_PKGS $EARLY_APPS libnotify xdg-utils
+  _pf_on tailscale  && echo tailscale
+  _pf_on deferred   && deferred_pkgs
+  _pf_on mousepad   && echo mousepad
+  if _pf_on ollamapkg; then for k in "${!GSEL[@]}"; do [[ ${GSEL[$k]} == on && $k =~ ^(ollama|rocm) ]] && echo "$k"; done; fi
+  return 0
+}
+start_prefetch() {
+  local repo want urls
+  repo=$(pacman -Slq 2>/dev/null | sort -u) || return 0
+  want=$(prefetch_names | awk '!seen[$0]++' | grep -Fxf <(printf '%s\n' "$repo") || true)
+  [[ -n $want ]] || return 0
+  urls=$(pacman -Sp --needed --print-format '%l' $want 2>/dev/null) || return 0     # with dependencies, in order
+  [[ -n $urls ]] || return 0
+  cat > "$RUNDIR/prefetch.sh" <<'SH'
+c=/var/cache/pacman/pkg; t=$c/.archpost-prefetch; mkdir -p "$t"
+get() { local u=$1 f=${1##*/}; [[ -e $c/$f ]] && return 0
+        curl -fsL --retry 2 --connect-timeout 10 -o "$t/$f" "$u" && mv -f "$t/$f" "$c/$f" || rm -f "$t/$f"; }
+export -f get; export c t
+xargs -r -P 4 -n 1 bash -c 'get "$1"' _
+rmdir "$t" 2>/dev/null; echo "prefetch done $(date '+%T')"
+SH
+  echo "Downloading $(wc -l <<<"$urls") packages for the coming steps in the background (log: $RUNDIR/prefetch.log)."
+  sudo -n nice -n 10 bash "$RUNDIR/prefetch.sh" <<<"$urls" >>"$RUNDIR/prefetch.log" 2>&1 &
+}
+
 case $PHASE in 1|both) RUN_ORDER=("${ORDER1[@]}"); PH_LABEL="Phase 1 · " ;; 2) RUN_ORDER=("${ORDER2[@]}"); PH_LABEL="Phase 2 · " ;; esac
 [[ $PHASE == 1 ]] && PH_LABEL="Phase 1 · "
 ensure_qt_backend || true      # decided once, so no build ever asks which Qt multimedia backend to use
 [[ $PHASE == 2 ]] && new_logdir 2 || new_logdir 1
+ensure_build_speed || true
+(( BACKGROUND )) || start_prefetch || true
 run_steps
 print_summary
 print_report
 
 if (( BACKGROUND )); then
-  finish_background
+  finish_background; ts_reminder
 elif [[ $PHASE == both ]] && (( ! ABORT )); then
   p2=1
   if (( BG )); then start_phase2; p2=$?; else p2=2; fi
   case $p2 in
-    1) echo; echo "Phase 2: nothing to install either." ;;
+    1) echo; echo "Phase 2: nothing to install either."; finish_remote_setup; ts_reminder ;;
     0) echo
        echo "${C_G}Phase 1 is done: the desktop is ready to use.${C_0}"
        echo "Phase 2 (long downloads and builds) continues in the background. A notification tells you when it is done"
        echo "or when it needs you (a step failed and waits for your decision)."
-       echo "  watch it live:  bash ~/archpost.sh --attach      (screen: detach with Ctrl-A, then D; it keeps running)"
-       echo "  progress:       bash ~/archpost.sh --status       log:  tail -f $P2_LOG"
-       notify "Phase 1 is done" "The desktop is ready. Phase 2 runs in the background: bash ~/archpost.sh --attach to watch it." ;;
-    2) RUN_ORDER=("${ORDER2[@]}"); RESULT=(); PH_LABEL="Phase 2 · "; ABORT=0; new_logdir 2
-       run_steps; print_summary; print_report ;;
+       echo "  watch it live:  $SELF_CMD --attach      (screen: detach with Ctrl-A, then D; it keeps running)"
+       echo "  progress:       $SELF_CMD --status       log:  tail -f $P2_LOG"
+       notify "Phase 1 is done" "The desktop is ready. Phase 2 runs in the background: $SELF_CMD --attach to watch it."
+       finish_remote_setup; ts_reminder ;;     # while phase 2 runs: the Tailscale login / HTTPS, if still open
+    2) echo; echo "${C_G}Phase 1 is done: the desktop is ready to use. Phase 2 starts now, in this terminal.${C_0}"
+       notify "Phase 1 is done" "The desktop is ready. Phase 2 runs in the terminal."
+       RUN_ORDER=("${ORDER2[@]}"); RESULT=(); PH_LABEL="Phase 2 · "; ABORT=0; new_logdir 2
+       run_steps; print_summary; print_report
+       finish_remote_setup; ts_reminder ;;
   esac
+else
+  ts_reminder
 fi
