@@ -669,7 +669,8 @@ themes100|100 Omarchy themes for Hype (about 4 GB download, plus the installed c
 trex|TRex: screen OCR in 6 languages + QR codes (Python venv)|on
 tailscale|Tailscale: install, enable tailscaled, log in (login page in Firefox + QR code)|on
 opencode|Install opencode (AI CLI for fixing the OS)|on
-plugins|Caelestia shell plugins (right after caelestia install, same session)|on'
+plugins|Caelestia shell plugins (right after caelestia install, same session)|on
+menus|Launcher entries for installed tools that have none (Carbonyl, opencode, Ollama chat, Open WebUI, TRex ...)|on'
 
 SVC_LIST='sshd|SSH server|on
 qemu-guest-agent|QEMU guest agent|on
@@ -899,7 +900,7 @@ pick() {  # pick "Title" "data" ARRAYNAME [BACK_LABEL]: 1 = Back (selection unch
 # bluetooth before keybinds: both append to hypr-user.lua and the keybind-menu loader line must stay the last one
 ORDER1=(gpu services snapper caelestia plugins bluetooth keybinds essentials tailscale tailremote)
 # deferred first: the packages archinstall left for after the first login (Docker before containers, playwright, ...)
-ORDER2=(deferred mousepad trex signed lsw waydroid mpv flightdeck gliff mcconfig hype playwright themes100 containers carbonyl ollamapkg ollamagpu ollama llm opencode)
+ORDER2=(deferred mousepad trex signed lsw waydroid mpv flightdeck gliff mcconfig hype playwright themes100 containers carbonyl ollamapkg ollamagpu ollama llm opencode menus)
 ORDER=("${ORDER1[@]}" "${ORDER2[@]}")
 phase_of() { local i; for i in "${ORDER2[@]}"; do [[ $i == "$1" ]] && { echo 2; return; }; done; echo 1; }
 declare -A TITLE=(
@@ -907,7 +908,7 @@ declare -A TITLE=(
   [gpu]="Graphics drivers"                       [essentials]="Essentials (Firefox, LibreOffice, NewsFlash)"  [tailremote]="TailRemote"  [ollamapkg]="Ollama + GPU backend"
   [services]="Starting and enabling services"
   [ollamagpu]="Ollama GPU access + diagnostics"  [snapper]="Btrfs snapshots (snapper + snap-pac)"
-  [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"  [carbonyl]="Carbonyl (terminal browser)"
+  [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"  [carbonyl]="Carbonyl (terminal browser)"  [menus]="Launcher entries"
   [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
   [llm]="web_chat_ollama scripts -> ~/llm"
   [keybinds]="keybind-menu (Hyprland shortcut menu)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"  [mousepad]="Mousepad (text editor)"  [signed]="Signed (PDF editor)"  [hype]="Hype (presentations)"  [themes100]="100 Omarchy themes"  [trex]="TRex (OCR and QR)"  [lsw]="LSW (Windows in a VM)"  [waydroid]="Waydroid (Android apps)"  [mpv]="mpv + HDR monitors"
@@ -1315,6 +1316,63 @@ probe_carbonyl() {
   if docker image inspect "$CARBONYL_IMAGE" &>/dev/null; then st carbonyl ok "carbonyl command, Docker image present"
   elif docker info &>/dev/null; then st carbonyl partial "carbonyl command, Docker image not pulled"
   else st carbonyl ok "carbonyl command present (Docker image not checked: no access to Docker right now)"; fi
+}
+
+# ── launcher entries: the Caelestia app menu only lists programs that have a .desktop file ──
+# Several tools installed here are plain commands, terminal programs or web pages. This adds an entry for each
+# one that is installed, unless some .desktop file already starts it (packages such as Signed, FlightDeck, LSW,
+# Hype, Mousepad and mpv bring their own). Terminal programs open in a terminal window through archpost-term.
+APPS_DIR=$HOME/.local/share/applications
+# id|name|comment|icon|terminal 0/1|command (first word = the program checked for)
+MENU_ITEMS='carbonyl|Carbonyl|Chromium web browser in the terminal|web-browser|1|carbonyl
+opencode|opencode|AI help for this system, in the terminal|utilities-terminal|1|opencode
+ollama-chat|Ollama chat|Chat with a local AI model in the terminal|utilities-terminal|1|ollama-chat
+open-webui|Open WebUI|Local AI chat in the browser (Ollama)|applications-internet|0|open-webui
+portainer|Portainer|Manage Docker containers in the browser|applications-internet|0|portainer
+llm-web-chat|LLM web chat|The web chat from ~/llm (chat_web.py)|applications-internet|1|llm-web-chat
+trex|TRex: text from screen|Select an area: its text goes to the clipboard (OCR)|edit-copy|0|trex
+trex-qr|TRex: QR code|Select a QR code: its text is copied, links open|edit-find|0|trex --qr --open-urls
+mc|Midnight Commander|File manager in the terminal|system-file-manager|1|mc
+keybind-menu|Keybind menu|Search all Hyprland shortcuts (SUPER + ALT + K)|input-keyboard|0|keybind-menu
+tailremote|TailRemote|Remote desktop hub: QR code, link, status|preferences-desktop-remote-desktop|0|tailremote
+gliff-connect|gliff|Remote desktop over SSH: asks for user@host|preferences-desktop-remote-desktop|1|gliff-connect'
+menu_has_entry() {   # menu_has_entry PROGRAM: some .desktop file (not ours) already starts it
+  local d
+  for d in /usr/share/applications /usr/local/share/applications "$APPS_DIR" /var/lib/flatpak/exports/share/applications; do
+    [[ -d $d ]] || continue
+    grep -lsE "^Exec=([^ ]*/)?$1( |$)" "$d"/*.desktop 2>/dev/null | grep -qv '/archpost-' && return 0
+  done
+  return 1
+}
+has_cmd() {   # has_cmd PROGRAM: on PATH, or in ~/.local/bin (not on PATH yet while this script runs)
+  command -v "$1" >/dev/null || [[ -x $HOME/.local/bin/$1 ]]
+}
+menu_target_ok() {   # menu_target_ok ID PROGRAM: what the entry starts is really there
+  case $1 in
+    open-webui) docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx open-webui \
+                  || sudo -n docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx open-webui ;;
+    portainer)  docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx portainer \
+                  || sudo -n docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx portainer ;;
+    llm-web-chat) [[ -f $HOME/llm/chat_web.py ]] ;;
+    ollama-chat)  has_cmd ollama ;;
+    gliff-connect) has_cmd gliff ;;
+    opencode)   has_cmd opencode || [[ -x $HOME/.opencode/bin/opencode ]] ;;
+    *) has_cmd "$2" ;;
+  esac
+}
+menu_missing() {   # ids of entries that should exist but do not (used by the probe)
+  local id name com icon term cmd prog
+  while IFS='|' read -r id name com icon term cmd; do
+    [[ -n $id ]] || continue; prog=${cmd%% *}
+    menu_target_ok "$id" "$prog" || continue
+    [[ -f $APPS_DIR/archpost-$id.desktop ]] && continue
+    menu_has_entry "$prog" && continue
+    echo "$id"
+  done <<<"$MENU_ITEMS"
+}
+probe_menus() {
+  local m; m=$(menu_missing | tr '\n' ' ')
+  if [[ -n $m ]]; then st menus partial "no launcher entry yet: $m"; else st menus ok "every installed tool has a launcher entry"; fi
 }
 
 probe_waydroid() {
@@ -2499,6 +2557,65 @@ LUA
     echo "   $o: HDR monitor, 10-bit output added to hypr-user.lua"
   done
   command -v hyprctl >/dev/null && [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] && hyprctl reload >/dev/null 2>&1 || true
+}
+
+step_menus() {
+  local id name com icon term cmd prog n=0 b=$HOME/.local/bin
+  mkdir -p "$APPS_DIR" "$b"
+  # archpost-term CMD...: a terminal window for a terminal program; on an error the window stays open to read it
+  cat > "$b/archpost-term" <<'TERM'
+#!/bin/bash
+# archpost-term CMD...: run a terminal program in a new terminal window (used by launcher entries)
+set -u
+run=(bash -c '"$@"; rc=$?; if (( rc )); then echo; read -rp "Exit code $rc. Press Enter to close. " _; fi' archpost-term "$@")
+for t in kitty foot ghostty alacritty wezterm konsole xterm; do command -v "$t" >/dev/null && break; t=""; done
+case $t in
+  kitty|foot) exec "$t" "${run[@]}" ;;
+  wezterm)    exec wezterm start -- "${run[@]}" ;;
+  "")         notify-send "archpost-term" "No terminal found (kitty, foot, alacritty ...)"; exit 1 ;;
+  *)          exec "$t" -e "${run[@]}" ;;
+esac
+TERM
+  # small helpers behind some entries
+  cat > "$b/ollama-chat" <<'OC'
+#!/bin/bash
+# ollama-chat: chat in the terminal with the best local model there is (K2-Horizon, else the first one listed)
+m=$(ollama list 2>/dev/null | awk 'NR>1{print $1}' | grep -m1 '^k2-horizon-long' || true)
+[[ -n $m ]] || m=$(ollama list 2>/dev/null | awk 'NR>1 && $1 !~ /^opencode-helper/{print $1; exit}')
+[[ -n $m ]] || { echo "No Ollama model is installed (archpost.sh: the ollama step)."; exit 1; }
+echo "Model: $m   (/bye quits)"; exec ollama run "$m"
+OC
+  printf '#!/bin/bash\n# open-webui: Open WebUI (Docker) in the browser\nexec xdg-open http://localhost:8080\n' > "$b/open-webui"
+  printf '#!/bin/bash\n# portainer: Portainer (Docker) in the browser\nexec xdg-open https://localhost:9443\n' > "$b/portainer"
+  printf '#!/bin/bash\n# llm-web-chat: the web chat from ~/llm\ncd "$HOME/llm" && exec python chat_web.py "$@"\n' > "$b/llm-web-chat"
+  cat > "$b/gliff-connect" <<'GC'
+#!/bin/bash
+# gliff-connect: asks for user@host, then starts gliff (remote Hyprland desktop over SSH)
+h=$(zenity --entry --title="gliff" --text="Connect to (user@host):" 2>/dev/null) || exit 0
+[[ -n $h ]] && exec gliff "$h"
+GC
+  chmod +x "$b/archpost-term" "$b/ollama-chat" "$b/open-webui" "$b/portainer" "$b/llm-web-chat" "$b/gliff-connect"
+  # an opencode installed by its own script lives in ~/.opencode/bin
+  if [[ -x $HOME/.opencode/bin/opencode ]] && ! has_cmd opencode; then ln -sf "$HOME/.opencode/bin/opencode" "$b/opencode"; fi
+  while IFS='|' read -r id name com icon term cmd; do
+    [[ -n $id ]] || continue; prog=${cmd%% *}
+    menu_target_ok "$id" "$prog" || continue
+    if [[ ! -f $APPS_DIR/archpost-$id.desktop ]] && menu_has_entry "$prog"; then echo "   $name: has its own entry"; continue; fi
+    local ex=$b/$cmd; [[ -x $b/$prog ]] || ex=$cmd
+    (( term )) && ex="$b/archpost-term $ex"
+    local body f=$APPS_DIR/archpost-$id.desktop
+    body=$(printf '[Desktop Entry]\nType=Application\nName=%s\nComment=%s\nExec=%s\nIcon=%s\nTerminal=false\nCategories=Utility;' \
+      "$name" "$com" "$ex" "$icon")
+    [[ -f $f && $(<"$f") == "$body" ]] && continue          # unchanged: nothing to do
+    printf '%s\n' "$body" > "$f"
+    echo "   $name: launcher entry added"; n=$((n + 1))
+  done <<<"$MENU_ITEMS"
+  update-desktop-database "$APPS_DIR" 2>/dev/null || true
+  # Caelestia reads the entries when the shell starts: reload it so they show up now
+  if (( n )) && command -v caelestia >/dev/null && [[ -n ${WAYLAND_DISPLAY:-} ]]; then
+    { caelestia shell -k && setsid -f caelestia shell -d; } >/dev/null 2>&1 || true
+  fi
+  echo "$n launcher entries added (type their name in the Caelestia launcher)."
 }
 
 step_carbonyl() {
