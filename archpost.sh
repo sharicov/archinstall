@@ -661,6 +661,7 @@ gliff|gliff: Hyprland remote desktop over SSH (built from source)|on
 mousepad|Mousepad text editor, default for text files|on
 signed|Signed: PDF editor from Omarchy (default for PDF files)|on
 lsw|LSW: Windows 11 in a VM with native Wayland windows (AUR lsw-bin)|on
+waydroid|Waydroid: Android apps in a window, with Google Play (about 1 GB of Android images)|on
 hype|Hype: Markdown presentations, export to PDF / PowerPoint (built from source)|on
 themes100|100 Omarchy themes for Hype (about 4 GB download, plus the installed copies)|on
 trex|TRex: screen OCR in 6 languages + QR codes (Python venv)|on
@@ -752,7 +753,7 @@ RAM_MB=$(awk '/^MemTotal/{print int($2/1024)}' /proc/meminfo)
 LOWRAM=0; (( RAM_MB < 4096 )) && LOWRAM=1
 if (( LOWRAM )); then
   # under 4 GB (e.g. 1.5 GB netbooks): no local AI, no VMs or containers, no long Qt/Rust builds; you can still tick them
-  nowant ollamapkg ollamagpu ollama llm containers lsw playwright themes100 hype gliff
+  nowant ollamapkg ollamagpu ollama llm containers lsw waydroid playwright themes100 hype gliff
   FLIGHTDECK_PKG=astra-flightdeck-bin    # precompiled: building it needs more memory than this machine has
 fi
 # "caelestia install" pulls the repo caelestia-shell, which replaces the plugins build: the plugins step must run
@@ -895,7 +896,7 @@ pick() {  # pick "Title" "data" ARRAYNAME [BACK_LABEL]: 1 = Back (selection unch
 # bluetooth before keybinds: both append to hypr-user.lua and the keybind-menu loader line must stay the last one
 ORDER1=(gpu services snapper caelestia plugins bluetooth keybinds essentials tailscale tailremote)
 # deferred first: the packages archinstall left for after the first login (Docker before containers, playwright, ...)
-ORDER2=(deferred mousepad trex signed lsw flightdeck gliff mcconfig hype playwright themes100 containers ollamapkg ollamagpu ollama llm opencode)
+ORDER2=(deferred mousepad trex signed lsw waydroid flightdeck gliff mcconfig hype playwright themes100 containers ollamapkg ollamagpu ollama llm opencode)
 ORDER=("${ORDER1[@]}" "${ORDER2[@]}")
 phase_of() { local i; for i in "${ORDER2[@]}"; do [[ $i == "$1" ]] && { echo 2; return; }; done; echo 1; }
 declare -A TITLE=(
@@ -906,7 +907,7 @@ declare -A TITLE=(
   [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"
   [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
   [llm]="web_chat_ollama scripts -> ~/llm"
-  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"  [mousepad]="Mousepad (text editor)"  [signed]="Signed (PDF editor)"  [hype]="Hype (presentations)"  [themes100]="100 Omarchy themes"  [trex]="TRex (OCR and QR)"  [lsw]="LSW (Windows in a VM)"
+  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"  [mousepad]="Mousepad (text editor)"  [signed]="Signed (PDF editor)"  [hype]="Hype (presentations)"  [themes100]="100 Omarchy themes"  [trex]="TRex (OCR and QR)"  [lsw]="LSW (Windows in a VM)"  [waydroid]="Waydroid (Android apps)"
   [opencode]="opencode AI CLI"                   [plugins]="Caelestia shell plugins")
 
 SEL_ORDER=("${ORDER[@]}")                                  # steps that get a decision now
@@ -1223,6 +1224,30 @@ probe_flightdeck() {
 }
 
 probe_gliff() { if inst gliff; then st gliff ok "gliff installed"; mark_outdated gliff "$GLIFF_REPO"; else st gliff missing "not installed"; fi; }
+
+hypr_user_add() {   # hypr_user_add MARKER < block: once; before the keybind-menu loader line if there is one
+  local f=$HOME/.config/caelestia/hypr-user.lua blk n
+  [[ -f $f ]] || return 1
+  grep -qF -- "$1" "$f" && return 0
+  blk=$(mktemp); cat > "$blk"
+  n=$(grep -n 'keybind-menu' "$f" | head -n1 | cut -d: -f1)
+  if [[ -n $n ]]; then
+    # start of the loader's own block: back up over its comment lines
+    while (( n > 1 )) && sed -n "$((n - 1))p" "$f" | grep -q '^--'; do n=$((n - 1)); done
+    { head -n $((n - 1)) "$f"; cat "$blk"; echo; tail -n +"$n" "$f"; } > "$f.new" && mv "$f.new" "$f"
+  else
+    { echo; cat "$blk"; } >> "$f"
+  fi
+  rm -f "$blk"
+  if command -v luac >/dev/null; then luac -p "$f"; fi
+}
+
+probe_waydroid() {
+  inst waydroid || { st waydroid missing "not installed"; return; }
+  if [[ ! -f /var/lib/waydroid/images/system.img ]]; then st waydroid partial "installed, Android images not downloaded (waydroid init)"
+  elif ! systemctl is-enabled --quiet waydroid-container 2>/dev/null; then st waydroid partial "installed, waydroid-container service not enabled"
+  else st waydroid ok "installed, Android images present, container service enabled"; fi
+}
 
 probe_lsw() {
   inst lsw-bin || { st lsw missing "lsw-bin is not installed"; return; }
@@ -2330,6 +2355,100 @@ step_tailscale() {
     systemctl --user restart $TR_UNIT || true
   fi
   echo "Tailscale up: $(tailscale ip -4 | head -n1)"
+}
+
+step_waydroid() {
+  # Waydroid: Android in a Hyprland window. Hyprland is the Wayland compositor, so no Weston (and no
+  # WAYLAND_DISPLAY=waydroid-0 trick from X11 guides).
+  # 1. the kernel needs binder (Arch kernels: the Rust driver, CONFIG_ANDROID_BINDER_IPC_RUST)
+  if ! grep -q binder /proc/filesystems; then
+    echo "This kernel has no binder driver, which Waydroid needs. Fix: install linux-zen + linux-zen-headers and"
+    echo "boot it, or binder_linux-dkms (AUR) with your kernel's -headers package; then run  $SELF_CMD  again."
+    exit 1
+  fi
+  # an upgraded kernel without a reboot: its modules are gone, nftables cannot load (Waydroid's network fails)
+  [[ -d /usr/lib/modules/$(uname -r) ]] || { echo "The kernel was updated: reboot, then run  $SELF_CMD  again."; exit 75; }
+  # 2. packages: dnsmasq + nftables for its network, pyclip for the shared clipboard, kernel-modules-hook so a
+  #    later kernel update without a reboot does not break it again
+  yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" waydroid dnsmasq nftables python-pyclip kernel-modules-hook
+  if systemctl cat linux-modules-cleanup.service &>/dev/null; then sudo systemctl enable linux-modules-cleanup.service || true; fi
+  # nftables modules at every boot (Waydroid's network script needs them)
+  printf 'nf_tables\nnft_chain_nat\nnft_masq\nnf_nat\nnft_ct\n' | sudo tee /etc/modules-load.d/waydroid.conf >/dev/null
+  sudo modprobe -a nf_tables nft_chain_nat nft_masq nf_nat nft_ct 2>/dev/null || true
+  # Waydroid starts its own dnsmasq: a system-wide one on port 53/67 would block it
+  if systemctl is-active --quiet dnsmasq; then
+    echo "   note: the dnsmasq service is running; if Android gets no network:  sudo systemctl disable --now dnsmasq"
+  fi
+  # ufw (only when active): DNS + DHCP for the container, and forwarding
+  if systemctl is-active --quiet ufw 2>/dev/null; then
+    sudo ufw allow 53 >/dev/null; sudo ufw allow 67 >/dev/null; sudo ufw default allow FORWARD >/dev/null
+  fi
+  # 3. the container service (the package does not start it on Arch)
+  sudo systemctl enable --now waydroid-container
+  # 4. Android with Google apps (about 1 GB); skipped when the images are already there
+  if [[ ! -f /var/lib/waydroid/images/system.img ]]; then
+    echo "Downloading Android (system + vendor images with Google apps, about 1 GB) ..."
+    sudo waydroid init -s GAPPS -f
+  else
+    echo "Android images already present (sudo waydroid init -s GAPPS -f  downloads them again)."
+  fi
+  # 5. Hyprland: Android opens as a centred floating window (before the keybind-menu loader line)
+  hypr_user_add "-- waydroid window" <<'LUA' || echo "   (no Caelestia hypr-user.lua: the window rule was not added)"
+-- waydroid window: Android floats, centred, 1280x800
+hl.window_rule({
+    name = "waydroid",
+    match = { class = "^(Waydroid)$" },
+    float = true,
+    size = { 1280, 800 },
+    center = true,
+})
+LUA
+  # 6. one click from the Caelestia app menu: a launcher that starts the session in the background, waits until
+  #    Android is ready, then opens the window (no terminals). It replaces the package's "Waydroid" menu entry.
+  mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
+  cat > "$HOME/.local/bin/waydroid-launch" <<'WL'
+#!/bin/bash
+# waydroid-launch [PACKAGE]: start Android from the app menu. Starts the session in the background if needed,
+# waits until Android is ready, then opens the full UI (or one app: waydroid-launch com.android.settings).
+set -u
+log=${XDG_RUNTIME_DIR:-/tmp}/waydroid-session.log
+note() { command -v notify-send >/dev/null && notify-send -a Waydroid -i waydroid "Waydroid" "$1"; return 0; }
+session_up() { waydroid status 2>/dev/null | grep -Eq 'Session:[[:space:]]*RUNNING'; }
+if ! systemctl is-active --quiet waydroid-container; then
+  note "The Waydroid service is not running. In a terminal: sudo systemctl enable --now waydroid-container"
+  exit 1
+fi
+if ! session_up; then
+  note "Starting Android, the window opens in a moment ..."
+  : > "$log"
+  setsid -f waydroid session start >>"$log" 2>&1 </dev/null
+  for _ in $(seq 1 90); do
+    grep -q 'is ready' "$log" 2>/dev/null && break
+    grep -qiE 'error|failed' "$log" 2>/dev/null && { note "Android did not start: see $log"; exit 1; }
+    sleep 1
+  done
+fi
+if [[ -n ${1:-} ]]; then exec waydroid app launch "$1"; else exec waydroid show-full-ui; fi
+WL
+  chmod +x "$HOME/.local/bin/waydroid-launch"
+  # same file name as the package's entry, so the menu shows one "Waydroid" that uses the launcher
+  local de=Waydroid.desktop; [[ -f /usr/share/applications/waydroid.desktop ]] && de=waydroid.desktop
+  cat > "$HOME/.local/share/applications/$de" <<DESK
+[Desktop Entry]
+Type=Application
+Name=Waydroid
+GenericName=Android
+Comment=Android apps in a window
+Exec=$HOME/.local/bin/waydroid-launch
+Icon=waydroid
+Categories=X-WayDroid-App;System;Emulator;
+Keywords=android;apps;play store;
+DESK
+  update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+  sudo systemctl restart waydroid-container
+  echo "Waydroid ready. Start Android from the Caelestia app menu: \"Waydroid\" (or  waydroid-launch  in a terminal)."
+  echo "   The first start shows the Android setup screens."
+  echo "   Play Store says 'not Play Protect certified': see the Waydroid section of the README."
 }
 
 step_lsw() {
