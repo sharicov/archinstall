@@ -662,6 +662,7 @@ mousepad|Mousepad text editor, default for text files|on
 signed|Signed: PDF editor from Omarchy (default for PDF files)|on
 lsw|LSW: Windows 11 in a VM with native Wayland windows (AUR lsw-bin)|on
 waydroid|Waydroid: Android apps in a window, with Google Play (about 1 GB of Android images)|on
+mpv|mpv video player (gpu-next, Vulkan, HDR passthrough), default for videos, 10-bit output on HDR monitors|on
 hype|Hype: Markdown presentations, export to PDF / PowerPoint (built from source)|on
 themes100|100 Omarchy themes for Hype (about 4 GB download, plus the installed copies)|on
 trex|TRex: screen OCR in 6 languages + QR codes (Python venv)|on
@@ -896,7 +897,7 @@ pick() {  # pick "Title" "data" ARRAYNAME [BACK_LABEL]: 1 = Back (selection unch
 # bluetooth before keybinds: both append to hypr-user.lua and the keybind-menu loader line must stay the last one
 ORDER1=(gpu services snapper caelestia plugins bluetooth keybinds essentials tailscale tailremote)
 # deferred first: the packages archinstall left for after the first login (Docker before containers, playwright, ...)
-ORDER2=(deferred mousepad trex signed lsw waydroid flightdeck gliff mcconfig hype playwright themes100 containers ollamapkg ollamagpu ollama llm opencode)
+ORDER2=(deferred mousepad trex signed lsw waydroid mpv flightdeck gliff mcconfig hype playwright themes100 containers ollamapkg ollamagpu ollama llm opencode)
 ORDER=("${ORDER1[@]}" "${ORDER2[@]}")
 phase_of() { local i; for i in "${ORDER2[@]}"; do [[ $i == "$1" ]] && { echo 2; return; }; done; echo 1; }
 declare -A TITLE=(
@@ -907,7 +908,7 @@ declare -A TITLE=(
   [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"
   [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
   [llm]="web_chat_ollama scripts -> ~/llm"
-  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"  [mousepad]="Mousepad (text editor)"  [signed]="Signed (PDF editor)"  [hype]="Hype (presentations)"  [themes100]="100 Omarchy themes"  [trex]="TRex (OCR and QR)"  [lsw]="LSW (Windows in a VM)"  [waydroid]="Waydroid (Android apps)"
+  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"  [mousepad]="Mousepad (text editor)"  [signed]="Signed (PDF editor)"  [hype]="Hype (presentations)"  [themes100]="100 Omarchy themes"  [trex]="TRex (OCR and QR)"  [lsw]="LSW (Windows in a VM)"  [waydroid]="Waydroid (Android apps)"  [mpv]="mpv + HDR monitors"
   [opencode]="opencode AI CLI"                   [plugins]="Caelestia shell plugins")
 
 SEL_ORDER=("${ORDER[@]}")                                  # steps that get a decision now
@@ -1240,6 +1241,40 @@ hypr_user_add() {   # hypr_user_add MARKER < block: once; before the keybind-men
   fi
   rm -f "$blk"
   if command -v luac >/dev/null; then luac -p "$f"; fi
+}
+
+hdr_outputs() {   # connected monitors whose EDID announces HDR10 (CTA-861 HDR static metadata block with PQ / ST 2084)
+  local d
+  for d in "${DRM_SYSFS:-/sys/class/drm}"/card*-*; do
+    [[ -r $d/status && $(<"$d/status") == connected && -r $d/edid ]] || continue
+    python3 - "$d/edid" <<'PY' && echo "${d##*/card[0-9]-}"
+import sys
+e = open(sys.argv[1], 'rb').read()
+for b in range(1, len(e) // 128):
+    x = e[b * 128:(b + 1) * 128]
+    if len(x) < 4 or x[0] != 0x02:            # CTA-861 extension blocks only
+        continue
+    end, i = x[2], 4
+    while 4 <= i < end and i < 127:
+        tag, ln = x[i] >> 5, x[i] & 0x1f
+        if tag == 7 and ln >= 2 and x[i + 1] == 0x06 and x[i + 2] & 0x04:   # extended tag 6, EOTF bit 2 = PQ
+            sys.exit(0)
+        i += 1 + ln
+sys.exit(1)
+PY
+  done
+}
+mpv_conf_ok() { grep -qs '^vo=gpu-next' "$HOME/.config/mpv/mpv.conf"; }
+probe_mpv() {
+  inst mpv || { st mpv missing "not installed"; return; }
+  mpv_conf_ok || { st mpv partial "installed, mpv.conf without the gpu-next / HDR settings"; return; }
+  grep -qs '^video/mp4=mpv.desktop' "${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list" \
+    || { st mpv partial "installed, not the default video player"; return; }
+  local o miss=""
+  for o in $(hdr_outputs 2>/dev/null); do
+    grep -qs "output = \"$o\".*bitdepth = 10" "$HOME/.config/caelestia/hypr-user.lua" || miss+=" $o"
+  done
+  if [[ -n $miss ]]; then st mpv partial "HDR monitor without 10-bit output:$miss"; else st mpv ok "installed, gpu-next / HDR settings, HDR monitors 10-bit"; fi
 }
 
 probe_waydroid() {
@@ -2246,7 +2281,12 @@ for path in sys.argv[4:]:
         s = section(name)
         idx = next((i for i, l in enumerate(s[1]) if l.startswith(mime + '=')), None)
         old = split(s[1][idx].split('=', 1)[1]) if idx is not None else []
-        line = mime + '=' + fmt(fn(old))
+        new = fn(old)
+        if not new:                       # nothing left (e.g. no removed apps): no empty "mime=;" line
+            if idx is not None:
+                del s[1][idx]
+            return
+        line = mime + '=' + fmt(new)
         if idx is None:
             s[1].append(line)
         else:
@@ -2260,7 +2300,8 @@ for path in sys.argv[4:]:
                lambda v: ';'.join(v) + ';')
     out = '\n'.join(pre).rstrip('\n')
     out = (out + '\n\n' if out else '') + '\n\n'.join(
-        '[' + n + ']\n' + '\n'.join(l for l in ls if l.strip()) for n, ls in secs) + '\n'
+        '[' + n + ']\n' + '\n'.join(l for l in ls if l.strip()) for n, ls in secs
+        if any(l.strip() for l in ls)) + '\n'
     open(path, 'w').write(out)
     print('   pinned', mime, '->', handler, 'in', path)
 MIMEPY
@@ -2357,6 +2398,56 @@ step_tailscale() {
   echo "Tailscale up: $(tailscale ip -4 | head -n1)"
 }
 
+step_mpv() {
+  local conf=$HOME/.config/mpv/mpv.conf o api=vulkan ctx=waylandvk
+  sudo pacman -S --needed --noconfirm mpv vulkan-tools
+  # gpu-api=vulkan needs a real Vulkan GPU: older cards (nouveau before Kepler, GMA, pre-GCN Radeon) only have
+  # OpenGL, and the software Vulkan (lavapipe) would play badly. Those get OpenGL so videos still play.
+  if ! vulkaninfo --summary 2>/dev/null | grep -Eq 'deviceType *= *PHYSICAL_DEVICE_TYPE_(DISCRETE|INTEGRATED)_GPU'; then
+    api=opengl ctx=wayland
+    echo "   no hardware Vulkan on this GPU: mpv uses OpenGL (gpu-api=opengl, gpu-context=wayland)"
+  fi
+  mkdir -p "${conf%/*}"; touch "$conf"
+  # set these keys, keep everything else in the file (a key that is already there is replaced, not duplicated)
+  local kv k
+  for kv in "vo=gpu-next" "gpu-api=$api" "gpu-context=$ctx" "hwdec=auto-safe" \
+            "target-colorspace-hint=yes" "target-colorspace-hint-mode=source"; do
+    k=${kv%%=*}
+    if grep -q "^$k=" "$conf"; then sed -i "s|^$k=.*|$kv|" "$conf"; else echo "$kv" >> "$conf"; fi
+  done
+  echo "mpv.conf:"; sed 's/^/   /' "$conf"
+  # mpv opens videos from cosmic-files and Thunar (and xdg-open): every video type mpv declares in its desktop
+  # file is pinned to mpv.desktop in all mimeapps lists those file managers read (see mimeapps_pin)
+  local de=/usr/share/applications/mpv.desktop m n=0
+  [[ -f $de ]] || { echo "mpv.desktop not found: no file associations."; exit 1; }
+  for m in $(sed -n 's/^MimeType=//p' "$de" | tr ';' '\n' | grep '^video/'); do
+    mimeapps_pin "$m" mpv.desktop "" >/dev/null; n=$((n + 1))
+  done
+  update-desktop-database "${XDG_DATA_HOME:-$HOME/.local/share}/applications" 2>/dev/null || true
+  echo "mpv is the default for $n video types (cosmic-files, Thunar, xdg-open)"
+  [[ $(xdg-mime query default video/mp4 2>/dev/null) == mpv.desktop ]] || echo "   warning: xdg-mime still reports $(xdg-mime query default video/mp4 2>/dev/null) for video/mp4"
+  # HDR monitors: 10-bit output in Hyprland (only those whose EDID says HDR10)
+  local f=$HOME/.config/caelestia/hypr-user.lua hdr
+  hdr=$(hdr_outputs || true)
+  if [[ -z $hdr ]]; then echo "No connected monitor announces HDR: monitor settings unchanged."; return 0; fi
+  [[ -f $f ]] || { echo "HDR monitors: $hdr, but there is no Caelestia hypr-user.lua to put the setting in."; return 0; }
+  for o in $hdr; do
+    if grep -v '^[[:space:]]*--' "$f" | grep -q "output = \"$o\""; then
+      # your own active monitor line for it: adding a second one could change its scale or position
+      grep -v '^[[:space:]]*--' "$f" | grep "output = \"$o\"" | grep -q 'bitdepth = 10' \
+        && echo "   $o: already 10-bit" \
+        || echo "   $o is HDR: add  bitdepth = 10  to your own hl.monitor line for it in hypr-user.lua (not changed)"
+      continue
+    fi
+    hypr_user_add "-- hdr: $o" <<LUA
+-- hdr: $o announces HDR10: 10-bit output
+hl.monitor({ output = "$o", mode = "preferred", position = "auto", scale = 1, bitdepth = 10 })
+LUA
+    echo "   $o: HDR monitor, 10-bit output added to hypr-user.lua"
+  done
+  command -v hyprctl >/dev/null && [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] && hyprctl reload >/dev/null 2>&1 || true
+}
+
 step_waydroid() {
   # Waydroid: Android in a Hyprland window. Hyprland is the Wayland compositor, so no Weston (and no
   # WAYLAND_DISPLAY=waydroid-0 trick from X11 guides).
@@ -2382,6 +2473,22 @@ step_waydroid() {
   # ufw (only when active): DNS + DHCP for the container, and forwarding
   if systemctl is-active --quiet ufw 2>/dev/null; then
     sudo ufw allow 53 >/dev/null; sudo ufw allow 67 >/dev/null; sudo ufw default allow FORWARD >/dev/null
+  fi
+  # Docker sets the iptables FORWARD policy to DROP when it starts, which silently drops Android's traffic on the
+  # waydroid0 bridge. Accept that bridge in Docker's DOCKER-USER chain (meant for exactly this), every time the
+  # container service starts (after Docker, so the chain exists). Without Docker the lines do nothing.
+  if command -v dockerd >/dev/null || systemctl cat docker.service &>/dev/null; then
+    sudo mkdir -p /etc/systemd/system/waydroid-container.service.d
+    sudo tee /etc/systemd/system/waydroid-container.service.d/docker-forward.conf >/dev/null <<'DROPIN'
+# archpost: let Android's network through Docker's FORWARD drop policy
+[Unit]
+After=docker.service
+
+[Service]
+ExecStartPost=-/bin/sh -c 'for d in -i -o; do iptables -C DOCKER-USER $d waydroid0 -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER $d waydroid0 -j ACCEPT; done'
+DROPIN
+    sudo systemctl daemon-reload
+    echo "   Docker found: Android's bridge (waydroid0) is accepted in Docker's DOCKER-USER chain"
   fi
   # 3. the container service (the package does not start it on Arch)
   sudo systemctl enable --now waydroid-container
