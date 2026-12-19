@@ -650,6 +650,7 @@ ollamagpu|Ollama GPU access + diagnostics (for the chosen GPU)|on
 snapper|Configure snapper for / (+ snap-pac, timers)|on
 caelestia|Caelestia: CLI, hypr-user.lua, caelestia install, hypr link|on
 containers|Docker: Portainer + Open WebUI|on
+carbonyl|Carbonyl: Chromium in the terminal (Docker image), command  carbonyl URL|on
 ollama|Pull Ollama models + GPU check|on
 playwright|playwright install firefox|on
 llm|Copy the web_chat_ollama files (chat_web.py, index.html) to ~/llm|on
@@ -746,6 +747,7 @@ declare -A NOWANT=()            # steps whose package you did not choose in arch
 nowant() { local i; for i in "$@"; do STEP[$i]=off; NOWANT[$i]=1; done; }
 wants_pkg caelestia-cli     || nowant caelestia plugins keybinds
 wants_pkg docker            || nowant containers
+wants_pkg docker            || nowant carbonyl
 wants_pkg python-playwright || nowant playwright
 wants_pkg mc                || nowant mcconfig
 deferred_pkgs() { [[ -f $CHOICES ]] && sed -n 's/^defer=//p' "$CHOICES"; return 0; }
@@ -897,7 +899,7 @@ pick() {  # pick "Title" "data" ARRAYNAME [BACK_LABEL]: 1 = Back (selection unch
 # bluetooth before keybinds: both append to hypr-user.lua and the keybind-menu loader line must stay the last one
 ORDER1=(gpu services snapper caelestia plugins bluetooth keybinds essentials tailscale tailremote)
 # deferred first: the packages archinstall left for after the first login (Docker before containers, playwright, ...)
-ORDER2=(deferred mousepad trex signed lsw waydroid mpv flightdeck gliff mcconfig hype playwright themes100 containers ollamapkg ollamagpu ollama llm opencode)
+ORDER2=(deferred mousepad trex signed lsw waydroid mpv flightdeck gliff mcconfig hype playwright themes100 containers carbonyl ollamapkg ollamagpu ollama llm opencode)
 ORDER=("${ORDER1[@]}" "${ORDER2[@]}")
 phase_of() { local i; for i in "${ORDER2[@]}"; do [[ $i == "$1" ]] && { echo 2; return; }; done; echo 1; }
 declare -A TITLE=(
@@ -905,7 +907,7 @@ declare -A TITLE=(
   [gpu]="Graphics drivers"                       [essentials]="Essentials (Firefox, LibreOffice, NewsFlash)"  [tailremote]="TailRemote"  [ollamapkg]="Ollama + GPU backend"
   [services]="Starting and enabling services"
   [ollamagpu]="Ollama GPU access + diagnostics"  [snapper]="Btrfs snapshots (snapper + snap-pac)"
-  [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"
+  [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"  [carbonyl]="Carbonyl (terminal browser)"
   [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
   [llm]="web_chat_ollama scripts -> ~/llm"
   [keybinds]="keybind-menu (Hyprland shortcut menu)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"  [mousepad]="Mousepad (text editor)"  [signed]="Signed (PDF editor)"  [hype]="Hype (presentations)"  [themes100]="100 Omarchy themes"  [trex]="TRex (OCR and QR)"  [lsw]="LSW (Windows in a VM)"  [waydroid]="Waydroid (Android apps)"  [mpv]="mpv + HDR monitors"
@@ -1305,6 +1307,14 @@ probe_mpv() {
     grep -qs "output = \"$o\".*bitdepth = 10" "$HOME/.config/caelestia/hypr-user.lua" || miss+=" $o"
   done
   if [[ -n $miss ]]; then st mpv partial "HDR monitor without 10-bit output:$miss"; else st mpv ok "installed, gpu-next / HDR settings, HDR monitors 10-bit"; fi
+}
+
+CARBONYL_IMAGE=fathyb/carbonyl
+probe_carbonyl() {
+  [[ -x $HOME/.local/bin/carbonyl ]] || { st carbonyl missing "not installed (no carbonyl command)"; return; }
+  if docker image inspect "$CARBONYL_IMAGE" &>/dev/null; then st carbonyl ok "carbonyl command, Docker image present"
+  elif docker info &>/dev/null; then st carbonyl partial "carbonyl command, Docker image not pulled"
+  else st carbonyl ok "carbonyl command present (Docker image not checked: no access to Docker right now)"; fi
 }
 
 probe_waydroid() {
@@ -2489,6 +2499,24 @@ LUA
     echo "   $o: HDR monitor, 10-bit output added to hypr-user.lua"
   done
   command -v hyprctl >/dev/null && [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] && hyprctl reload >/dev/null 2>&1 || true
+}
+
+step_carbonyl() {
+  # Carbonyl (github.com/fathyb/carbonyl): Chromium rendered in the terminal, video and audio included. Run from its
+  # Docker image, so no Chromium libraries on the host. The command  carbonyl URL  wraps the docker run.
+  command -v docker >/dev/null || { echo "Docker is not installed (archinstall's virtualisation packages / the deferred step)."; exit 1; }
+  systemctl is-active --quiet docker || sudo systemctl enable --now docker
+  sudo docker pull "$CARBONYL_IMAGE"
+  mkdir -p "$HOME/.local/bin"
+  cat > "$HOME/.local/bin/carbonyl" <<'CB'
+#!/bin/bash
+# carbonyl [URL]: Chromium in the terminal (Docker image fathyb/carbonyl). Ctrl+C quits.
+# Without docker group rights yet (they come with the next login), it falls back to sudo.
+d=(docker); docker info >/dev/null 2>&1 || d=(sudo docker)
+exec "${d[@]}" run --rm -ti fathyb/carbonyl "${@:-https://duckduckgo.com}"
+CB
+  chmod +x "$HOME/.local/bin/carbonyl"
+  echo "Carbonyl ready: run  carbonyl https://youtube.com  in a terminal (a bigger terminal window = a sharper picture)."
 }
 
 step_waydroid() {
