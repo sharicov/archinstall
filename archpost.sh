@@ -455,7 +455,13 @@ ui_check() {
       IFS=$IFS_OLD
       for i in "${!tags[@]}"; do
         rows+=("$([[ ${states[$i]} == on ]] && echo TRUE || echo FALSE)" "${tags[$i]}")
-        if [[ -n ${UI_COLS:-} ]]; then IFS='|' read -ra fs <<<"${items[$i]}"; rows+=("${fs[@]}"); else rows+=("${items[$i]}"); fi
+        if [[ -n ${UI_COLS:-} ]]; then
+          # every row needs exactly one value per column: read -a drops a trailing empty field ("a|b|c|"),
+          # and one missing value shifts all later rows (their tick ends up in the Details column)
+          IFS='|' read -ra fs <<<"${items[$i]}"
+          while (( ${#fs[@]} < ${#hs[@]} )); do fs+=(""); done
+          rows+=("${fs[@]:0:${#hs[@]}}")
+        else rows+=("${items[$i]}"); fi
       done
       out=$(_zen --list --checklist --title="$title" --text="$(_gtxt "$text")" --ok-label="Next" --cancel-label="$back" \
            --extra-button="Select all" --extra-button="Select none" --width=980 --height=640 "${cols[@]}" \
@@ -465,7 +471,10 @@ ui_check() {
       local -a args=()
       for i in "${!tags[@]}"; do
         d=${items[$i]}
-        if [[ -n ${UI_COLS:-} ]]; then IFS='|' read -ra fs <<<"$d"; d=$(printf '%-22.22s %-8s %-16s %s' "${fs[@]}"); fi
+        if [[ -n ${UI_COLS:-} ]]; then
+          IFS='|' read -ra fs <<<"$d"; while (( ${#fs[@]} < 4 )); do fs+=(""); done
+          d=$(printf '%-22.22s %-8s %-16s %s' "${fs[@]:0:4}")
+        fi
         args+=("${tags[$i]}" "${d:0:110}" "${states[$i]}")
       done
       out=$(_dlg --title "$title" --ok-label "Next" --cancel-label "$back" --extra-button --extra-label "All" \
@@ -1297,6 +1306,14 @@ sys.exit(1)
 PY
   done
 }
+hdr_line_state() {   # hdr_line_state FILE OUTPUT -> none | ten | single (one-line hl.monitor without 10-bit) | other
+  local f=$1 o=$2 l
+  l=$(grep -v '^[[:space:]]*--' "$f" 2>/dev/null | grep "output = \"$o\"" || true)
+  if [[ -z $l ]]; then echo none
+  elif grep -q 'bitdepth = 10' <<<"$l"; then echo ten
+  elif grep -q 'hl\.monitor(' <<<"$l" && grep -q '})' <<<"$l"; then echo single
+  else echo other; fi        # spread over several lines: left to you
+}
 mpv_conf_ok() { grep -qs '^vo=gpu-next' "$HOME/.config/mpv/mpv.conf"; }
 probe_mpv() {
   inst mpv || { st mpv missing "not installed"; return; }
@@ -1305,7 +1322,7 @@ probe_mpv() {
     || { st mpv partial "installed, not the default video player"; return; }
   local o miss=""
   for o in $(hdr_outputs 2>/dev/null); do
-    grep -qs "output = \"$o\".*bitdepth = 10" "$HOME/.config/caelestia/hypr-user.lua" || miss+=" $o"
+    case $(hdr_line_state "$HOME/.config/caelestia/hypr-user.lua" "$o") in none|single) miss+=" $o" ;; esac
   done
   if [[ -n $miss ]]; then st mpv partial "HDR monitor without 10-bit output:$miss"; else st mpv ok "installed, gpu-next / HDR settings, HDR monitors 10-bit"; fi
 }
@@ -1360,10 +1377,14 @@ menu_target_ok() {   # menu_target_ok ID PROGRAM: what the entry starts is reall
     *) has_cmd "$2" ;;
   esac
 }
-menu_missing() {   # ids of entries that should exist but do not (used by the probe)
+MENU_DECLINED=${XDG_STATE_HOME:-$HOME/.local/state}/archpost/menus-declined   # entries you unticked (one id per line)
+MENU_SEL=""          # entries chosen in the menu question (empty = all missing ones)
+menu_declined() { grep -qsx "$1" "$MENU_DECLINED"; }
+menu_missing() {   # ids of entries that could be added and are not there (ALL=1: declined ones too)
   local id name com icon term cmd prog
   while IFS='|' read -r id name com icon term cmd; do
     [[ -n $id ]] || continue; prog=${cmd%% *}
+    [[ ${ALL:-0} == 1 ]] || ! menu_declined "$id" || continue
     menu_target_ok "$id" "$prog" || continue
     [[ -f $APPS_DIR/archpost-$id.desktop ]] && continue
     menu_has_entry "$prog" && continue
@@ -1372,7 +1393,7 @@ menu_missing() {   # ids of entries that should exist but do not (used by the pr
 }
 probe_menus() {
   local m; m=$(menu_missing | tr '\n' ' ')
-  if [[ -n $m ]]; then st menus partial "no launcher entry yet: $m"; else st menus ok "every installed tool has a launcher entry"; fi
+  if [[ -n $m ]]; then st menus partial "no launcher entry yet: $m"; else st menus ok "launcher entries present (or declined by you)"; fi
 }
 
 probe_waydroid() {
@@ -1609,7 +1630,7 @@ existing_flow() {
 WRITE_HYPR=0
 # Phase 2 (background) never asks: it loads the decisions phase 1 saved. Run on its own (no plan) it asks like phase 1.
 save_plan() {
-  declare -p STEP ACTION RES GSEL SVC MODELS GPU_VENDOR GPU_LEGACY GPU_CLASS WRITE_HYPR BG 2>/dev/null > "$PLAN_FILE" || true
+  declare -p STEP ACTION RES GSEL SVC MODELS GPU_VENDOR GPU_LEGACY GPU_CLASS WRITE_HYPR BG MENU_SEL 2>/dev/null > "$PLAN_FILE" || true
 }
 load_plan() { source "$PLAN_FILE"; }
 USE_PLAN=0
@@ -1663,6 +1684,28 @@ else
     esac
     stage=$((stage + 1)); dir=1
   done
+fi
+# launcher entries: you choose which ones (all missing ones ticked); unticked ones are remembered as declined
+if [[ ${STEP[menus]:-off} == on ]] && (( ! YES && ! USE_PLAN )); then
+  mapfile -t _miss < <(ALL=1 menu_missing)
+  if ((${#_miss[@]})); then
+    _args=()
+    for _id in "${_miss[@]}"; do
+      IFS='|' read -r _ _n _c _ <<<"$(grep "^$_id|" <<<"$MENU_ITEMS")"
+      _args+=("$_id" "$_n: $_c" "$(menu_declined "$_id" && echo off || echo on)")
+    done
+    if _out=$(ui_check "Launcher entries" "These installed tools have no entry in the app launcher yet. Tick the ones you want there.\nUnticked ones are remembered: they no longer mark this step incomplete. Tick \"Launcher entries\" in the step list to see them here again." "Skip" "${_args[@]}"); then
+      MENU_SEL=$(tr '\n' ' ' <<<"$_out")
+      mkdir -p "${MENU_DECLINED%/*}"
+      for _id in "${_miss[@]}"; do
+        if [[ " $MENU_SEL " == *" $_id "* ]]; then sed -i "/^$_id\$/d" "$MENU_DECLINED" 2>/dev/null || true
+        else menu_declined "$_id" || echo "$_id" >> "$MENU_DECLINED"; fi
+      done
+      [[ -n ${MENU_SEL// /} ]] || STEP[menus]=off
+    else
+      STEP[menus]=off                 # Skip: nothing this time, asked again next run
+    fi
+  fi
 fi
 clear
 [[ $PHASE == 2 ]] || save_plan        # phase 2 (started by phase 1 or later by hand) reads this
@@ -2543,13 +2586,21 @@ step_mpv() {
   if [[ -z $hdr ]]; then echo "No connected monitor announces HDR: monitor settings unchanged."; return 0; fi
   [[ -f $f ]] || { echo "HDR monitors: $hdr, but there is no Caelestia hypr-user.lua to put the setting in."; return 0; }
   for o in $hdr; do
-    if grep -v '^[[:space:]]*--' "$f" | grep -q "output = \"$o\""; then
-      # your own active monitor line for it: adding a second one could change its scale or position
-      grep -v '^[[:space:]]*--' "$f" | grep "output = \"$o\"" | grep -q 'bitdepth = 10' \
-        && echo "   $o: already 10-bit" \
-        || echo "   $o is HDR: add  bitdepth = 10  to your own hl.monitor line for it in hypr-user.lua (not changed)"
-      continue
-    fi
+    case $(hdr_line_state "$f" "$o") in
+      ten)   echo "   $o: already 10-bit"; continue ;;
+      single)
+        # your own one-line hl.monitor for it: add bitdepth = 10 (or change the value), keep everything else
+        [[ -f $f.before-hdr ]] || cp "$f" "$f.before-hdr"
+        sed -i -E "/^[[:space:]]*--/! { /output = \"$o\"/ {
+          /bitdepth *= *[0-9]+/ s/bitdepth *= *[0-9]+/bitdepth = 10/
+          /bitdepth/! s/[[:space:]]*\}[[:space:]]*\)/, bitdepth = 10 })/
+        } }" "$f"
+        echo "   $o: bitdepth = 10 added to your own hl.monitor line (backup: ${f##*/}.before-hdr)"
+        continue ;;
+      other)
+        echo "   $o is HDR: its hl.monitor is spread over several lines; add  bitdepth = 10  there yourself (not changed)"
+        continue ;;
+    esac
     hypr_user_add "-- hdr: $o" <<LUA
 -- hdr: $o announces HDR10: 10-bit output
 hl.monitor({ output = "$o", mode = "preferred", position = "auto", scale = 1, bitdepth = 10 })
@@ -2600,6 +2651,11 @@ GC
   while IFS='|' read -r id name com icon term cmd; do
     [[ -n $id ]] || continue; prog=${cmd%% *}
     menu_target_ok "$id" "$prog" || continue
+    # only the entries chosen in the question (an existing entry of ours is kept up to date)
+    if [[ ! -f $APPS_DIR/archpost-$id.desktop ]]; then
+      if [[ -n $MENU_SEL ]]; then [[ " $MENU_SEL " == *" $id "* ]] || continue
+      else menu_declined "$id" && continue; fi
+    fi
     if [[ ! -f $APPS_DIR/archpost-$id.desktop ]] && menu_has_entry "$prog"; then echo "   $name: has its own entry"; continue; fi
     local ex=$b/$cmd; [[ -x $b/$prog ]] || ex=$cmd
     (( term )) && ex="$b/archpost-term $ex"

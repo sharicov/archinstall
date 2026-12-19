@@ -376,7 +376,13 @@ ui_check() {
       IFS=$IFS_OLD
       for i in "${!tags[@]}"; do
         rows+=("$([[ ${states[$i]} == on ]] && echo TRUE || echo FALSE)" "${tags[$i]}")
-        if [[ -n ${UI_COLS:-} ]]; then IFS='|' read -ra fs <<<"${items[$i]}"; rows+=("${fs[@]}"); else rows+=("${items[$i]}"); fi
+        if [[ -n ${UI_COLS:-} ]]; then
+          # every row needs exactly one value per column: read -a drops a trailing empty field ("a|b|c|"),
+          # and one missing value shifts all later rows (their tick ends up in the Details column)
+          IFS='|' read -ra fs <<<"${items[$i]}"
+          while (( ${#fs[@]} < ${#hs[@]} )); do fs+=(""); done
+          rows+=("${fs[@]:0:${#hs[@]}}")
+        else rows+=("${items[$i]}"); fi
       done
       out=$(_zen --list --checklist --title="$title" --text="$(_gtxt "$text")" --ok-label="Next" --cancel-label="$back" \
            --extra-button="Select all" --extra-button="Select none" --width=980 --height=640 "${cols[@]}" \
@@ -386,7 +392,10 @@ ui_check() {
       local -a args=()
       for i in "${!tags[@]}"; do
         d=${items[$i]}
-        if [[ -n ${UI_COLS:-} ]]; then IFS='|' read -ra fs <<<"$d"; d=$(printf '%-22.22s %-8s %-16s %s' "${fs[@]}"); fi
+        if [[ -n ${UI_COLS:-} ]]; then
+          IFS='|' read -ra fs <<<"$d"; while (( ${#fs[@]} < 4 )); do fs+=(""); done
+          d=$(printf '%-22.22s %-8s %-16s %s' "${fs[@]:0:4}")
+        fi
         args+=("${tags[$i]}" "${d:0:110}" "${states[$i]}")
       done
       out=$(_dlg --title "$title" --ok-label "Next" --cancel-label "$back" --extra-button --extra-label "All" \
