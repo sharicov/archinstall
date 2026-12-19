@@ -1186,7 +1186,36 @@ auto_models() {
   elif (( r >= 4 ));  then echo "qwen3:1.7b"
   fi                                             # under 4 GB RAM: no model
 }
-models() { if [[ $MODELS == auto ]]; then auto_models; else echo "$MODELS"; fi; }
+# K2-Horizon-3.7B (IFM): small model for agentic work, coding and terminal tasks with long context, tool calling in
+# Ollama. Added to the default models. Its weights are 5.06B stored parameters, so: q8_0 = 5.4 GB, q4_K_M = 3.5 GB.
+# Ollama's default context (4096 below 24 GB VRAM) is far too small for it, so a copy with a larger context is made
+# ("k2-horizon-long"), sized so weights + context still fit: 32K needs about 3 GB more.
+k2_tag() {   # the K2-Horizon download that fits this machine; nothing if none does
+  local v=$(( ($(vram_mb) + 512) / 1024 )) r=$(( (RAM_MB + 512) / 1024 )) c
+  c=$(gpu_class 2>/dev/null || true)
+  [[ $c == nvidia_nouveau || $c == intel ]] && [[ -z $(hybrid_nvidia) ]] && v=0
+  if   (( v >= 10 )); then echo "ifm/k2-horizon:3.7b"          # q8_0, 5.4 GB + 32K context
+  elif (( v >= 6 ));  then echo "ifm/k2-horizon:3.7b-q4_K_M"   # 3.5 GB + 16-32K context
+  elif (( v < 4 && r >= 8 )); then echo "ifm/k2-horizon:3.7b-q4_K_M"   # CPU: slower, but works
+  fi
+}
+k2_ctx() {   # context for k2-horizon-long
+  local v=$(( ($(vram_mb) + 512) / 1024 )) r=$(( (RAM_MB + 512) / 1024 ))
+  local c; c=$(gpu_class 2>/dev/null || true)
+  [[ $c == nvidia_nouveau || $c == intel ]] && [[ -z $(hybrid_nvidia) ]] && v=0
+  if (( v >= 8 )); then echo 32768            # on the GPU the context sits in VRAM next to the weights
+  elif (( v >= 4 )); then echo 16384          # 6-7 GB: 3.5 GB weights + ~1.5 GB context
+  elif (( r >= 16 )); then echo 32768         # CPU: the context sits in RAM
+  else echo 16384; fi
+}
+K2_NAME=k2-horizon-long
+ollama_at_least() {   # ollama_at_least 0.40.4: the installed Ollama is that version or newer
+  local have; have=$(ollama --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | tail -n1)
+  [[ -n $have ]] && [[ $(printf '%s\n%s\n' "$1" "$have" | sort -V | head -n1) == "$1" ]]
+}
+models() {
+  if [[ $MODELS == auto ]]; then auto_models; k2_tag; else echo "$MODELS"; fi
+}
 
 probe_ollama() {
   command -v ollama >/dev/null || { st ollama missing "ollama is not installed"; return; }
@@ -1194,6 +1223,7 @@ probe_ollama() {
   have=$(timeout 8 ollama list 2>/dev/null | awk 'NR>1{print $1}')
   if [[ -z $have ]]; then st ollama partial "no models listed (service not running, or none pulled)"; return; fi
   for m in $(models); do grep -qxF "$m" <<<"$have" || grep -qxF "$m:latest" <<<"$have" || miss+=("$m"); done
+  [[ -n $(k2_tag) && $MODELS == auto ]] && ! grep -qx "$K2_NAME:latest" <<<"$have" && miss+=("$K2_NAME")
   if ((${#miss[@]})); then st ollama partial "models not pulled: ${miss[*]}"; else st ollama ok "all listed models are pulled"; fi
 }
 
@@ -2102,7 +2132,18 @@ step_ollama() {
   for i in {1..30}; do curl -fs http://127.0.0.1:11434 >/dev/null && break; sleep 1; done
   local list; list=$(models)
   echo "Graphics memory: $(( $(vram_mb) / 1024 )) GB, RAM: $(( RAM_MB / 1024 )) GB -> models: ${list:-none (too little memory)}"
-  for m in $list; do ollama pull "$m"; [[ -n $first ]] || first=$m; done
+  for m in $list; do
+    if [[ $m == ifm/k2-horizon* ]] && ! ollama_at_least 0.40.4; then
+      echo "   skipping $m: it needs Ollama 0.40.4 or newer (installed: $(ollama --version 2>/dev/null | tail -n1))"; continue
+    fi
+    ollama pull "$m"; [[ -n $first ]] || first=$m
+    if [[ $m == ifm/k2-horizon* ]]; then
+      # a copy with a usable context window, and listed in opencode (selectable there with /models)
+      printf 'FROM %s\nPARAMETER num_ctx %s\n' "$m" "$(k2_ctx)" > "$RUNDIR/k2.Modelfile"
+      ollama create "$K2_NAME" -f "$RUNDIR/k2.Modelfile" && echo "   $K2_NAME: $m with a $(k2_ctx)-token context"
+      opencode_add_model "$K2_NAME" "K2-Horizon 3.7B (local, long context)" || true
+    fi
+  done
   if [[ -n $first ]]; then
     echo "--- loading $first to check GPU use (PROCESSOR column should say GPU)"
     ollama run "$first" "Reply with OK" >/dev/null || true
@@ -2879,6 +2920,24 @@ finish_background() {
 AI_HELPER_MODEL=qwen3:1.7b AI_HELPER_NAME=opencode-helper
 ai_helper_wanted() {
   if [[ -f $CHOICES ]]; then chose opt aihelper; else (( RAM_MB >= 3072 )); fi
+}
+opencode_add_model() {   # opencode_add_model NAME LABEL: one more local Ollama model in opencode's list (not the default)
+  python3 - "$HOME/.config/opencode/opencode.json" "$1" "$2" <<'PY'
+import json, os, sys
+path, name, label = sys.argv[1:4]
+os.makedirs(os.path.dirname(path), exist_ok=True)
+try:
+    cfg = json.load(open(path))
+except Exception:
+    cfg = {}
+cfg.setdefault("$schema", "https://opencode.ai/config.json")
+prov = cfg.setdefault("provider", {}).setdefault("ollama", {})
+prov.setdefault("npm", "@ai-sdk/openai-compatible")
+prov.setdefault("name", "Ollama (local)")
+prov.setdefault("options", {}).setdefault("baseURL", "http://localhost:11434/v1")
+prov.setdefault("models", {})[name] = {"name": label, "tools": True}
+json.dump(cfg, open(path, "w"), indent=2)
+PY
 }
 opencode_local_config() {   # adds the local model to ~/.config/opencode/opencode.json (keeps everything else)
   python3 - "$HOME/.config/opencode/opencode.json" "$AI_HELPER_NAME" <<'PY'
