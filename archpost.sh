@@ -2444,9 +2444,30 @@ Icon=waydroid
 Categories=X-WayDroid-App;System;Emulator;
 Keywords=android;apps;play store;
 DESK
+  # "Android stop": stops Android from the menu (frees its memory). Named so that typing "android" in the menu
+  # search lists it right after the start entry, and typing "stop" does not hit it by accident.
+  cat > "$HOME/.local/bin/waydroid-stop" <<'WS'
+#!/bin/bash
+# waydroid-stop: stop the Android session (the container service keeps running, so the next start is quick)
+note() { command -v notify-send >/dev/null && notify-send -a Waydroid -i waydroid "Waydroid" "$1"; return 0; }
+if ! waydroid status 2>/dev/null | grep -Eq 'Session:[[:space:]]*RUNNING'; then note "Android is not running."; exit 0; fi
+if waydroid session stop >/dev/null 2>&1; then note "Android stopped, its memory is free again."
+else note "Android did not stop. In a terminal: waydroid session stop"; exit 1; fi
+WS
+  chmod +x "$HOME/.local/bin/waydroid-stop"
+  cat > "$HOME/.local/share/applications/waydroid-android-stop.desktop" <<DESK
+[Desktop Entry]
+Type=Application
+Name=Android stop
+Comment=Stop Android (Waydroid) and free its memory
+Exec=$HOME/.local/bin/waydroid-stop
+Icon=waydroid
+Categories=System;
+Keywords=waydroid;android;
+DESK
   update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
   sudo systemctl restart waydroid-container
-  echo "Waydroid ready. Start Android from the Caelestia app menu: \"Waydroid\" (or  waydroid-launch  in a terminal)."
+  echo "Waydroid ready. Caelestia app menu: \"Waydroid\" starts Android, \"Android stop\" stops it (waydroid-launch / waydroid-stop)."
   echo "   The first start shows the Android setup screens."
   echo "   Play Store says 'not Play Protect certified': see the Waydroid section of the README."
 }
