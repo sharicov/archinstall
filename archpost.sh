@@ -677,6 +677,7 @@ ollama|Pull Ollama models + GPU check|on
 playwright|playwright install firefox|on
 llm|Copy the web_chat_ollama files (chat_web.py, index.html) to ~/llm|on
 keybinds|keybind-menu: searchable Hyprland shortcut menu (SUPER + ALT + K)|on
+pcaliases|pcstatus / pclock / pcunlock: Caelestia screen lock from any terminal or over SSH (fish)|on
 bluetooth|Bluetooth: service, blueman tray applet (autostart), Caelestia shell reload|on
 mcconfig|mc_config: Midnight Commander for games and ROMs|on
 flightdeck|FlightDeck: Hyprland / Caelestia configuration manager (AUR)|on
@@ -920,7 +921,7 @@ pick() {  # pick "Title" "data" ARRAYNAME [BACK_LABEL]: 1 = Back (selection unch
 # tailscale + tailremote last in phase 1: the login needs you (and Firefox), and TailRemote needs the login.
 # They never block: if you do not log in right away, phase 1 goes on and the login waits for you at the end.
 # bluetooth before keybinds: both append to hypr-user.lua and the keybind-menu loader line must stay the last one
-ORDER1=(gpu services snapper caelestia plugins bluetooth keybinds essentials tailscale tailremote)
+ORDER1=(gpu services snapper caelestia plugins bluetooth keybinds essentials tailscale tailremote pcaliases)
 # deferred first: the packages archinstall left for after the first login (Docker before containers, playwright, ...)
 ORDER2=(deferred mousepad trex signed lsw waydroid mpv flightdeck gliff mcconfig hype playwright themes100 containers carbonyl ollamapkg ollamagpu ollama llm opencode menus)
 ORDER=("${ORDER1[@]}" "${ORDER2[@]}")
@@ -933,7 +934,7 @@ declare -A TITLE=(
   [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"  [carbonyl]="Carbonyl (terminal browser)"  [menus]="Launcher entries"
   [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
   [llm]="web_chat_ollama scripts -> ~/llm"
-  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"  [mousepad]="Mousepad (text editor)"  [signed]="Signed (PDF editor)"  [hype]="Hype (presentations)"  [themes100]="100 Omarchy themes"  [trex]="TRex (OCR and QR)"  [lsw]="LSW (Windows in a VM)"  [waydroid]="Waydroid (Android apps)"  [mpv]="mpv + HDR monitors"
+  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [pcaliases]="Screen lock commands (pclock ...)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"  [mousepad]="Mousepad (text editor)"  [signed]="Signed (PDF editor)"  [hype]="Hype (presentations)"  [themes100]="100 Omarchy themes"  [trex]="TRex (OCR and QR)"  [lsw]="LSW (Windows in a VM)"  [waydroid]="Waydroid (Android apps)"  [mpv]="mpv + HDR monitors"
   [opencode]="opencode AI CLI"                   [plugins]="Caelestia shell plugins")
 
 SEL_ORDER=("${ORDER[@]}")                                  # steps that get a decision now
@@ -1407,6 +1408,21 @@ menu_missing() {   # ids of entries that could be added and are not there (ALL=1
 probe_menus() {
   local m; m=$(menu_missing | tr '\n' ' ')
   if [[ -n $m ]]; then st menus partial "no launcher entry yet: $m"; else st menus ok "launcher entries present (or declined by you)"; fi
+}
+
+# ── screen lock commands (fish): Caelestia's lock screen from any terminal, also over SSH (ssh gamer pclock).
+# An SSH session has no WAYLAND_DISPLAY, so it is set to the desktop's display: wayland-1, the usual one under
+# Hyprland. Saved with "alias -s", i.e. as function files in ~/.config/fish/functions (fish loads them on use).
+PC_ALIASES='pcstatus|caelestia shell lock isLocked
+pcunlock|caelestia shell lock unlock
+pclock|caelestia shell lock lock'
+probe_pcaliases() {
+  command -v fish >/dev/null || { st pcaliases ok "fish is not installed (the commands are fish aliases)"; return; }
+  local n c miss=""
+  while IFS='|' read -r n c; do
+    grep -qsF "$c" "$HOME/.config/fish/functions/$n.fish" || miss+=" $n"
+  done <<<"$PC_ALIASES"
+  if [[ -n $miss ]]; then st pcaliases missing "missing:$miss"; else st pcaliases ok "pcstatus, pclock, pcunlock present"; fi
 }
 
 probe_waydroid() {
@@ -2703,6 +2719,17 @@ exec "${d[@]}" run --rm -ti fathyb/carbonyl "${@:-https://duckduckgo.com}"
 CB
   chmod +x "$HOME/.local/bin/carbonyl"
   echo "Carbonyl ready: run  carbonyl https://youtube.com  in a terminal (a bigger terminal window = a sharper picture)."
+}
+
+step_pcaliases() {
+  local n c
+  command -v fish >/dev/null || { echo "fish is not installed: skipped (these are fish aliases)."; return 0; }
+  command -v caelestia >/dev/null || echo "   note: the caelestia command is missing; the aliases work once Caelestia is installed"
+  while IFS='|' read -r n c; do
+    fish -c "alias -s $n 'env WAYLAND_DISPLAY=wayland-1 $c'" >/dev/null
+    echo "   $n -> env WAYLAND_DISPLAY=wayland-1 $c"
+  done <<<"$PC_ALIASES"
+  echo "Screen lock commands ready: pcstatus (locked? true/false), pclock, pcunlock; over SSH:  ssh $(hostname) pclock"
 }
 
 step_waydroid() {

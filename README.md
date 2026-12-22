@@ -149,6 +149,26 @@ Every entry can be toggled in the menu; the defaults live at the top of `archins
 
 Unattended by default; run `bash ~/archpost.sh --ask` to get menus back. Finished steps are remembered in `~/.local/state/archpost.done`, so re-running only does what is left. A failed step offers the same retry / shell / opencode / skip / abort menu.
 
+### Screen lock from anywhere
+
+Three fish aliases control Caelestia's lock screen. They work in any terminal on the PC and, more usefully, over SSH from another machine or your phone (through Tailscale), for example to unlock the PC before you connect with TailRemote:
+
+| Command | Does | Same as |
+|---------|------|---------|
+| `pcstatus` | prints whether the screen is locked (`true` / `false`) | `env WAYLAND_DISPLAY=wayland-1 caelestia shell lock isLocked` |
+| `pclock` | locks the screen | `env WAYLAND_DISPLAY=wayland-1 caelestia shell lock lock` |
+| `pcunlock` | unlocks the screen | `env WAYLAND_DISPLAY=wayland-1 caelestia shell lock unlock` |
+
+```bash
+ssh gamer pcstatus      # locked?
+ssh gamer pcunlock      # unlock, then connect with TailRemote
+ssh gamer pclock        # lock it again when you are done
+```
+
+- An SSH session has no `WAYLAND_DISPLAY`, so the aliases set it to `wayland-1`, the display of the Hyprland session (`echo $WAYLAND_DISPLAY` in a terminal on the PC shows yours; change the aliases if it differs, e.g. `alias -s pclock 'env WAYLAND_DISPLAY=wayland-2 caelestia shell lock lock'`).
+- They are saved with `alias -s`, i.e. as `~/.config/fish/functions/pcstatus.fish` (and so on). Fish loads them when they are used, so they work in `ssh gamer pclock` too, as long as fish is your login shell.
+- Anyone who can SSH in as you can unlock the screen with `pcunlock`, so keep SSH limited to your tailnet / your keys.
+
 ### Two phases: a usable desktop first, then the rest
 
 `archpost.sh` runs in two phases so the new installation is usable as soon as possible:
@@ -228,6 +248,7 @@ Everything skipped is listed in the summary as `KEEP` with its reason.
 | `gpu` | Phase 1. Detects every GPU and its generation from the PCI id. NVIDIA: Turing and newer (GTX 16xx, RTX) get `nvidia-open`; Maxwell / Pascal / Volta (GTX 750-10xx, GTX 860M GM107) the AUR `nvidia-580xx` driver; Kepler and older (ION, GT/GTX 2xx-7xx, GTX 560M, GTX 860M GK104) have no driver that builds on current kernels and use **nouveau** (Mesa, `vulkan-nouveau`). AMD: Vega and newer with ROCm; older cards (or the `radeon` kernel driver) get Vulkan and VA-API only. Intel: both VA-API drivers (old and new chips). Hybrid laptops (Intel/AMD screen + NVIDIA chip): the NVIDIA driver for that generation plus `nvidia-prime` (`prime-run APP`). The Ollama backend is its own step, `ollamapkg` |
 | `essentials` | Phase 1. Firefox, LibreOffice (`OFFICE_PKGS`, `libreoffice-fresh`), NewsFlash and any other pacman apps in `EARLY_APPS`, notifications; decides the Qt multimedia backend first |
 | `tailremote` | Phase 1, right after `tailscale`. `yay -S tailremote`: [TailRemote](https://github.com/LewisOrton/tailremote), remote desktop in any browser (phone too) over Tailscale. Enables `tailremote-host.service` (a user unit: needs your Hyprland session, otherwise the step ends as pending), makes your user the Tailscale operator, opens `tailscale0` in ufw when ufw is active, then checks that Tailscale Serve publishes `https://<host>.<tailnet>.ts.net:7443`. **One manual step:** enable MagicDNS and *HTTPS Certificates* at https://login.tailscale.com/admin/dns; the step opens that page and waits 3 minutes, the rest of the wait happens at the end of the run (without them `tailremote status` shows `NetworkError: tailscale serve failed (exit -1)`). Connect: Tailscale app on the phone, then open the printed link or scan the QR code from `tailremote`. Don't run `tailremote up` while the service runs (port 7442 is already taken) |
+| `pcaliases` | Desktop part, after `tailremote`. Three fish aliases saved with `alias -s` (function files in `~/.config/fish/functions/`): `pcstatus`, `pclock`, `pcunlock`, for Caelestia's lock screen from any terminal and over SSH; see [Screen lock from anywhere](#screen-lock-from-anywhere). Skipped when fish is not installed |
 | `deferred` | Phase 2, first. Installs what the installer's `defer` option left for after the first login (`defer=` lines in `~/.local/state/archinstall.choices`), enables their services (docker, libvirtd) if you chose them, and adds you to the `docker` / `libvirt` groups (active at the next login) |
 | `ollamapkg` | Phase 2. Ollama and the matching GPU backend (ROCm / CUDA, several GB), removes another vendor's backend if you agree, enables the `ollama` service if you chose it. A pin in `IgnorePkg` from an earlier run shows up as a conflict: unpin and update, or keep it |
 | `services` | Enables and starts the services you chose in `archinstall.sh` (sshd, fstrim, paccache, grub-btrfsd, docker, libvirtd, ollama, ...) |
