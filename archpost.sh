@@ -179,6 +179,19 @@ if ! sudo -n true 2>/dev/null; then
   notify_waiting "the sudo password is asked in the terminal"; sudo -v || exit 1; notify_done
 fi
 ( while true; do sudo -n true; sleep 50; kill -0 "$$" 2>/dev/null || exit; done ) &
+# Long builds (gliff, Hype, AUR packages) call sudo again only at their very end (makepkg -i, yay: pacman -U).
+# On some systems sudo asks again at that point despite the keepalive above (a zero timestamp_timeout,
+# per-process tickets ...), and a build that finishes while you are away fails ("sudo: timed out reading
+# password"). So for this run a passwordless rule is put in place, the same one a background phase 2 uses:
+# checked with visudo, removed when the script ends (cleanup) and by a timer after 8 hours whatever happens.
+if (( ! BACKGROUND )) && ! sudo -n -k true 2>/dev/null; then
+  if printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$(id -un)" | sudo tee "$P2_SUDO" >/dev/null \
+     && sudo chmod 440 "$P2_SUDO" && sudo visudo -cf "$P2_SUDO" >/dev/null; then
+    sudo systemd-run --on-active=8h --unit="archpost-sudo-run-$$" rm -f "$P2_SUDO" >/dev/null 2>&1 || true
+  else
+    sudo rm -f "$P2_SUDO"; echo "warning: no temporary sudo rule; long builds may ask for the password again at their end"
+  fi
+fi
 
 # ── network: check, recover, Wi-Fi TUI ──
 online() { getent hosts archlinux.org >/dev/null 2>&1 && curl -fsI --max-time 8 https://archlinux.org >/dev/null 2>&1; }
