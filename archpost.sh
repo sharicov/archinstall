@@ -1627,6 +1627,7 @@ QWENU_REPO=nokeepai/Qwen4-35B-A3B-Unbound-GGUF
 QWENU_DIR=$HOME/models/unbound
 QWENU_PORT=8082
 QWENU_UNIT=$HOME/.config/systemd/user/qwen4u.service
+QWENU_MCP=$HOME/.config/qwen4u/mcp.json        # MCP tool servers llama-server starts (web search)
 qwenu_plan() {   # "QUANT|CPU-OFFLOAD FLAGS|CONTEXT" for this PC, or "no REASON"; starting points from the guide
   # (RAM limits a little under 16/24/32 GB: MemTotal of a 32 GB PC is about 31 GB)
   local v=$(( ($(vram_mb) + 512) / 1024 )) r=$(( (RAM_MB + 512) / 1024 ))
@@ -1646,7 +1647,9 @@ probe_qwen4u() {
   elif [[ $q == no ]]; then st qwen4u ok "not suitable for this PC: ${p#no }"
   elif [[ ! -s $QWENU_DIR/.archpost-verified ]]; then st qwen4u missing "not installed (would download $q, about 25-32 GB)"
   elif [[ ! -f $QWENU_UNIT || ! -x $HOME/.local/bin/qwen-chat ]] || ! inst llama-cpp; then st qwen4u partial "model downloaded, llama.cpp, service or launcher entry missing"
-  else st qwen4u ok "$(<"$QWENU_DIR/.archpost-verified") verified, service qwen4u (port $QWENU_PORT)"; fi
+  elif ! grep -q -- '--mcp-servers-config' "$QWENU_UNIT" && llama-server --help 2>/dev/null | grep -q -- '--mcp-servers-config'; then
+    st qwen4u partial "installed, web search not set up yet (run the step again)"
+  else st qwen4u ok "$(<"$QWENU_DIR/.archpost-verified") verified, service qwen4u (port $QWENU_PORT)$(grep -q -- '--mcp-servers-config' "$QWENU_UNIT" && echo ", web search")"; fi
 }
 probe_opencode() {
   if command -v opencode >/dev/null || [[ -x $HOME/.opencode/bin/opencode ]]; then st opencode ok "installed"; else st opencode missing "not installed"; fi
@@ -3203,7 +3206,21 @@ step_qwen4u() {
     echo "   $q already downloaded and verified"
   fi
   model=$(qwenu_model "$q"); [[ -n $model ]] || { echo "No $q model file in $QWENU_DIR/$q."; exit 1; }
-  local args="-m $model --jinja -ngl 99 -ot per_layer_token_embd=CPU $off -fa on -c $ctx -ctk q8_0 -ctv q8_0 --parallel 1 --temp 0.7 --top-p 0.95 --top-k 20 --repeat-penalty 1.0 --reasoning off --host 127.0.0.1 --port $QWENU_PORT"
+  # web search: llama-server loads MCP servers itself (--mcp-servers-config, Cursor format), so Llama Chat offers
+  # them with no setup in the page. DuckDuckGo search + page fetching (nickclyde/duckduckgo-mcp-server, run by uvx,
+  # no API key). Not llama.cpp's own --tools: those are file and shell tools, not web search.
+  local mcp=""
+  if llama-server --help 2>/dev/null | grep -q -- '--mcp-servers-config'; then
+    inst uv || sudo pacman -S --needed --noconfirm uv
+    mkdir -p "${QWENU_MCP%/*}"
+    printf '{\n  "mcpServers": {\n    "ddg-search": { "command": "uvx", "args": ["duckduckgo-mcp-server"] }\n  }\n}\n' > "$QWENU_MCP"
+    echo "   web search: DuckDuckGo tool server ($QWENU_MCP); fetching it once with uvx"
+    timeout 180 uvx duckduckgo-mcp-server --help </dev/null >/dev/null 2>&1 || echo "   warning: uvx could not fetch duckduckgo-mcp-server now (it retries when the model starts)"
+    mcp="--mcp-servers-config $QWENU_MCP"
+  else
+    echo "   web search skipped: this llama.cpp has no --mcp-servers-config (update the system, then run this step again)"
+  fi
+  local args="-m $model --jinja -ngl 99 -ot per_layer_token_embd=CPU $off -fa on -c $ctx -ctk q8_0 -ctv q8_0 --parallel 1 --temp 0.7 --top-p 0.95 --top-k 20 --repeat-penalty 1.0 --reasoning off --host 127.0.0.1 --port $QWENU_PORT${mcp:+ $mcp}"
   mkdir -p "${QWENU_UNIT%/*}" "$HOME/.local/bin"
   cat > "$QWENU_UNIT" <<UNIT
 [Unit]
@@ -3228,6 +3245,7 @@ QW
   model_first_start qwen4u "$QWENU_PORT" "Qwen 4 Unbound" 15 'What is 17 + 25? Reply with the number only.' '42'
   echo "Uncensored Qwen 4 ready: launcher entry \"Qwen 4 Unbound\" (or qwen-chat) starts it and opens http://127.0.0.1:$QWENU_PORT;"
   echo "   \"Qwen stop\" (qwen-stop) frees the memory; qwen runs it in a terminal (qwen --reasoning on, qwen --n-cpu-moe 18 ...)."
+  [[ -n $mcp ]] && echo "   Web search: ask something current in the chat; the model calls the DuckDuckGo tool (more tools: $QWENU_MCP)."
   echo "   It is less likely to warn about danger: double-check anything about medicine, law, chemicals or electricity."
 }
 
