@@ -2787,7 +2787,7 @@ step_pcaliases() {
     fish -c "alias -s $n 'env WAYLAND_DISPLAY=wayland-1 $c'" >/dev/null
     echo "   $n -> env WAYLAND_DISPLAY=wayland-1 $c"
   done <<<"$PC_ALIASES"
-  echo "Screen lock commands ready: pcstatus (locked? true/false), pclock, pcunlock; over SSH:  ssh $(hostname) pclock"
+  echo "Screen lock commands ready: pcstatus (locked? true/false), pclock, pcunlock; over SSH:  ssh ${HOSTNAME:-$(uname -n)} pclock"   # no hostname(1): it is in inetutils, not installed by default
 }
 
 step_waydroid() {
