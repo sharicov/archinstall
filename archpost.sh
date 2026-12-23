@@ -155,6 +155,22 @@ notify() {   # notify "title" "text" [info|critical|wait]: never fatal
   return 0
 }
 export -f hypr_sig notify      # the caelestia installer runner (python) calls it too
+caelestia_restart() {   # restart the Caelestia shell: stop it, start it again detached. Done with quickshell itself
+  # (qs -c caelestia ...), which works whatever the caelestia CLI's "shell" subcommand does in a given version.
+  # -n: no second copy if one survived. Its log: qs log -c caelestia. Fails (1) outside a Wayland session.
+  [[ -n ${WAYLAND_DISPLAY:-} ]] && command -v qs >/dev/null || return 1
+  # Retried up to 3 times: quickshell can crash at startup while it loads app icons on its loader thread (random).
+  local try
+  qs -c caelestia kill >/dev/null 2>&1 || true
+  for try in 1 2 3; do
+    sleep 1
+    setsid -f qs -c caelestia -n -d >/dev/null 2>&1 </dev/null
+    sleep 5
+    pgrep -u "$(id -u)" -f 'qs -c caelestia' >/dev/null && return 0
+    echo "  Caelestia shell exited at startup (try $try of 3), starting it again" >&2
+  done
+  return 1
+}
 NOTIFY_PID=""
 notify_done() {
   [[ -n $NOTIFY_PID ]] || return 0
@@ -1008,7 +1024,7 @@ probe_deferred() {
 
 probe_essentials() {
   local p; local -a miss=()
-  for p in firefox $OFFICE_PKGS $EARLY_APPS libnotify; do inst "$p" || miss+=("$p"); done
+  for p in firefox $OFFICE_PKGS $EARLY_APPS libnotify less; do inst "$p" || miss+=("$p"); done
   if ((${#miss[@]})); then st essentials missing "not installed: ${miss[*]}"; else st essentials ok "Firefox, $OFFICE_PKGS, $EARLY_APPS installed"; fi
 }
 
@@ -1142,16 +1158,62 @@ probe_caelestia() {
   else st caelestia partial "caelestia-cli installed, config not linked"; fi
 }
 
+# Which Caelestia shell is installed, and is the plugins build at least as new? The plugins build (an AUR fork)
+# replaces the shell, but it can lag behind: e.g. caelestia-shell-git 2.6.0 while the plugins build is still on
+# 2.5.0. Swapping then would be a downgrade, so a newer shell is kept until the plugins build catches up.
+shell_pkg() { pacman -Qq 2>/dev/null | grep -xE 'caelestia-shell(-git|-plugins-git)?' | head -n1 || true; }
+pkg_base() { sed -nE 's/^([0-9]+:)?([0-9]+\.[0-9]+(\.[0-9]+)?).*/\2/p' <<<"$1"; }   # 1:2.6.0.r31.g5eed782-1 -> 2.6.0
+PLUGINS_BASE=unset PLUGINS_FORK_HAS=""
+aur_field() { yay -Si "$1" 2>/dev/null | sed -n "s/^$2 *: *//p" | head -n1; }   # sed: values hold colons (1:2.6, https://)
+plugins_base() {   # base version of the plugins build in the AUR (asked once per run); empty if unknown
+  [[ $PLUGINS_BASE == unset ]] && PLUGINS_BASE=$(pkg_base "$(aur_field caelestia-shell-plugins-git Version)")
+  echo "$PLUGINS_BASE"
+}
+plugins_fork_has() {   # plugins_fork_has 2.6.0: the plugins build's fork already contains upstream's release v2.6.0
+  # A -git package's AUR version comes from the fork's last own tag (it can say 2.5.0 after the fork merged 2.6.0),
+  # so look at the code: is upstream's tag an ancestor of the fork's HEAD? Fetches history only, no files.
+  [[ " $PLUGINS_FORK_HAS " == *" $1:yes "* ]] && return 0
+  [[ " $PLUGINS_FORK_HAS " == *" $1:no "* ]] && return 1
+  local url d r=no
+  url=$(aur_field caelestia-shell-plugins-git URL)
+  if [[ $url == https://* ]] && command -v git >/dev/null && d=$(mktemp -d); then
+    if timeout 180 git clone -q --filter=blob:none --no-checkout "$url" "$d/fork" 2>/dev/null \
+       && timeout 90 git -C "$d/fork" fetch -q --filter=blob:none https://github.com/caelestia-dots/shell tag "v$1" 2>/dev/null \
+       && git -C "$d/fork" merge-base --is-ancestor "v$1" HEAD 2>/dev/null; then r=yes; fi
+    rm -rf -- "$d"
+  fi
+  PLUGINS_FORK_HAS+=" $1:$r"
+  [[ $r == yes ]]
+}
+shell_base() { pkg_base "$(pacman -Q "$1" 2>/dev/null | awk '{print $2}')"; }
+# The plugins build kept crashing at startup: the step put the old shell back and noted the AUR version here,
+# so it is not tried again until the AUR has a newer plugins build.
+PLUGINS_CRASHED=$HOME/.local/state/archpost/plugins-crashed
+plugins_crashed() { [[ -s $PLUGINS_CRASHED && $(<"$PLUGINS_CRASHED") == "$(aur_field caelestia-shell-plugins-git Version)" ]]; }
+plugins_usable() {   # 0 = installing the plugins build is no downgrade (no shell, or the plugins build is as new)
+  local sh v pv; sh=$(shell_pkg)
+  [[ -z $sh || $sh == caelestia-shell-plugins-git ]] && return 0
+  plugins_crashed && return 1
+  v=$(shell_base "$sh"); pv=$(plugins_base)
+  [[ -z $v || -z $pv ]] && return 0                        # unknown: as before
+  [[ $(printf '%s\n%s\n' "$v" "$pv" | sort -V | head -n1) == "$v" ]] && return 0
+  plugins_fork_has "$v"                                    # its tag is older, but its code may already include $v
+}
 probe_plugins() {
-  local p=0 s=0 sch=""; inst caelestia-shell-plugins-git && p=1; inst caelestia-shell && s=1
-  if ((s)); then
-    st plugins conflict "the repo caelestia-shell is installed; the plugins build replaces it"
-    PCONF[plugins]=$'replace|Remove caelestia-shell, install caelestia-shell-plugins-git, reload the shell\nkeep|Keep the repo shell (no plugins), skip this step'
-  elif ((p)); then
-    command -v caelestia >/dev/null && sch=$(caelestia scheme get -n 2>/dev/null)
-    if [[ -n $sch && $sch != dynamic ]]; then st plugins partial "plugins build installed, colour scheme is '$sch' (not dynamic)"
-    else st plugins ok "plugins build installed, repo shell absent"; fi
-  else st plugins missing "no Caelestia shell installed"; fi
+  local sh sch=""; sh=$(shell_pkg)
+  command -v caelestia >/dev/null && sch=$(caelestia scheme get -n 2>/dev/null)
+  if [[ -z $sh ]]; then st plugins missing "no Caelestia shell installed"
+  elif [[ $sh != caelestia-shell-plugins-git ]] && plugins_crashed; then
+    st plugins ok "$sh kept: the plugins build $(<"$PLUGINS_CRASHED") crashed at startup; tried again when a newer one is out"
+  elif [[ $sh != caelestia-shell-plugins-git ]] && ! plugins_usable; then
+    if [[ -n $sch && $sch != dynamic ]]; then st plugins partial "$sh $(shell_base "$sh") kept (plugins build $(plugins_base) does not include it yet), colour scheme is '$sch'"
+    else st plugins ok "$sh $(shell_base "$sh") kept: the plugins build ($(plugins_base)) does not include it yet; plugins return when it does"; fi
+  elif [[ $sh != caelestia-shell-plugins-git ]]; then
+    st plugins conflict "$sh is installed; the plugins build ($(plugins_base)) replaces it"
+    PCONF[plugins]="replace|Remove $sh, install caelestia-shell-plugins-git, reload the shell
+keep|Keep $sh (no plugins), skip this step"
+  elif [[ -n $sch && $sch != dynamic ]]; then st plugins partial "plugins build installed, colour scheme is '$sch' (not dynamic)"
+  else st plugins ok "plugins build installed, no other shell"; fi
 }
 
 probe_bluetooth() {
@@ -1413,9 +1475,11 @@ probe_menus() {
 # ── screen lock commands (fish): Caelestia's lock screen from any terminal, also over SSH (ssh gamer pclock).
 # An SSH session has no WAYLAND_DISPLAY, so it is set to the desktop's display: wayland-1, the usual one under
 # Hyprland. Saved with "alias -s", i.e. as function files in ~/.config/fish/functions (fish loads them on use).
-PC_ALIASES='pcstatus|caelestia shell lock isLocked
-pcunlock|caelestia shell lock unlock
-pclock|caelestia shell lock lock'
+# They call the shell's lock IPC through quickshell directly (qs -c caelestia ipc call lock ...): that is what
+# "caelestia shell lock ..." passes on, and it keeps working when the caelestia CLI changes.
+PC_ALIASES='pcstatus|qs -c caelestia ipc call lock isLocked
+pcunlock|qs -c caelestia ipc call lock unlock
+pclock|qs -c caelestia ipc call lock lock'
 probe_pcaliases() {
   command -v fish >/dev/null || { st pcaliases ok "fish is not installed (the commands are fish aliases)"; return; }
   local n c miss=""
@@ -1921,11 +1985,12 @@ step_deferred() {
 }
 
 step_essentials() {
-  # what a desktop needs on day one: web browser, office suite, desktop notifications
+  # what a desktop needs on day one: web browser, office suite, desktop notifications; less: the pager git,
+  # man and systemctl use to show long output (without it "git log" fails with "cannot run less")
   local p
   ensure_qt_backend
-  sudo pacman -S --needed --noconfirm firefox $OFFICE_PKGS $EARLY_APPS libnotify xdg-utils
-  for p in firefox $OFFICE_PKGS $EARLY_APPS; do inst "$p" || { echo "$p was not installed."; exit 1; }; done
+  sudo pacman -S --needed --noconfirm firefox $OFFICE_PKGS $EARLY_APPS libnotify xdg-utils less
+  for p in firefox $OFFICE_PKGS $EARLY_APPS less; do inst "$p" || { echo "$p was not installed."; exit 1; }; done
 }
 
 step_tailremote() {
@@ -2350,13 +2415,8 @@ step_bluetooth() {
   if command -v bluetoothctl >/dev/null && ! timeout 10 bluetoothctl list 2>/dev/null | grep -q '^Controller'; then
     echo "   note: no Bluetooth adapter found (normal in a VM without USB passthrough); the service is enabled anyway."
   fi
-  # reload the shell so it picks up the running service (same as: qs -c caelestia)
-  if [[ -n ${WAYLAND_DISPLAY:-} ]] && command -v qs >/dev/null; then
-    qs kill -c caelestia 2>/dev/null || caelestia shell -k 2>/dev/null || true
-    qs -c caelestia -d >/dev/null 2>&1
-  else
-    echo "   not inside the Hyprland session: the shell is not reloaded (run: qs -c caelestia)"
-  fi
+  # reload the shell so it picks up the running service
+  caelestia_restart || echo "   the shell was not reloaded (outside the Hyprland session, or it kept crashing at startup): run qs -c caelestia kill; qs -c caelestia -n -d"
   # blueman tray applet: start it now (after the shell reload, so it registers in the new tray) ...
   if [[ -n ${WAYLAND_DISPLAY:-} ]] && ! pgrep -x blueman-applet >/dev/null; then
     setsid -f blueman-applet >/dev/null 2>&1
@@ -2697,9 +2757,7 @@ GC
   done <<<"$MENU_ITEMS"
   update-desktop-database "$APPS_DIR" 2>/dev/null || true
   # Caelestia reads the entries when the shell starts: reload it so they show up now
-  if (( n )) && command -v caelestia >/dev/null && [[ -n ${WAYLAND_DISPLAY:-} ]]; then
-    { caelestia shell -k && setsid -f caelestia shell -d; } >/dev/null 2>&1 || true
-  fi
+  (( n )) && { caelestia_restart || true; }
   echo "$n launcher entries added (type their name in the Caelestia launcher)."
 }
 
@@ -2724,7 +2782,7 @@ CB
 step_pcaliases() {
   local n c
   command -v fish >/dev/null || { echo "fish is not installed: skipped (these are fish aliases)."; return 0; }
-  command -v caelestia >/dev/null || echo "   note: the caelestia command is missing; the aliases work once Caelestia is installed"
+  command -v qs >/dev/null || echo "   note: quickshell (qs) is missing; the aliases work once the Caelestia shell is installed"
   while IFS='|' read -r n c; do
     fish -c "alias -s $n 'env WAYLAND_DISPLAY=wayland-1 $c'" >/dev/null
     echo "   $n -> env WAYLAND_DISPLAY=wayland-1 $c"
@@ -2907,17 +2965,37 @@ step_opencode() {
   command -v fish >/dev/null && fish -c "fish_add_path $HOME/.opencode/bin" || true
 }
 
+plugins_rollback() {   # plugins_rollback caelestia-shell-git: plugins build out, the previous shell back in
+  local old=$1 pkg
+  mkdir -p "${PLUGINS_CRASHED%/*}"; aur_field caelestia-shell-plugins-git Version > "$PLUGINS_CRASHED"
+  sudo pacman -Rdd --noconfirm caelestia-shell-plugins-git
+  # the package yay built before is usually still in its cache: no rebuild needed
+  pkg=$(ls -t "$HOME/.cache/yay/$old/$old"-[0-9]*.pkg.tar* 2>/dev/null | grep -v -- '-debug-' | head -n1 || true)
+  if [[ -n $pkg ]]; then sudo pacman -U --noconfirm "$pkg"
+  elif pacman -Si "$old" &>/dev/null; then sudo pacman -S --noconfirm "$old"
+  else yay -S "${YAY_OPTS[@]}" "$old"; fi
+  caelestia_restart || true
+  echo "$old is back. The plugins build is tried again when the AUR has a newer one (now: rm $PLUGINS_CRASHED)."
+}
 step_plugins() {
   # Runs in the same session right after "caelestia install" (no logout needed).
   command -v caelestia >/dev/null || { echo "caelestia is not installed: run the caelestia step first."; exit 1; }
   sudo snapper -c root create -d "before caelestia plugins" 2>/dev/null || true
-  if inst caelestia-shell-plugins-git && ! inst caelestia-shell && [[ ${ACTION[plugins]:-install} != update ]]; then
-    echo "caelestia-shell-plugins-git is already installed and the repo shell is absent: nothing to install."
+  local sh; sh=$(shell_pkg)
+  if [[ -n $sh && $sh != caelestia-shell-plugins-git ]] && plugins_crashed; then
+    echo "$sh kept: the plugins build $(<"$PLUGINS_CRASHED") crashed at startup last time. Tried again when the AUR has a newer one"
+    echo "   (to force a retry now: rm $PLUGINS_CRASHED)"
+    exit 0
+  elif [[ -n $sh && $sh != caelestia-shell-plugins-git ]] && ! plugins_usable; then
+    echo "$sh $(shell_base "$sh") is newer than the plugins build ($(plugins_base)): kept, no plugins for now."
+    echo "   (installing the plugins build would be a downgrade; this step installs it once it has caught up)"
+  elif [[ $sh == caelestia-shell-plugins-git ]] && [[ ${ACTION[plugins]:-install} != update ]]; then
+    echo "caelestia-shell-plugins-git is already installed and no other shell is: nothing to install."
   else
     # caelestia-shell-plugins-git conflicts with caelestia-shell. A --noconfirm build would answer the
     # "remove caelestia-shell?" prompt with No, so remove it first (-Rdd: ignore dependents such as the meta package).
     if inst caelestia-shell-debug; then sudo pacman -Rdd --noconfirm caelestia-shell-debug; fi
-    if inst caelestia-shell; then sudo pacman -Rdd --noconfirm caelestia-shell; fi
+    local o old=""; for o in caelestia-shell caelestia-shell-git; do inst "$o" && { old=$o; sudo pacman -Rdd --noconfirm "$o"; }; done
     yay -S "${YAY_OPTS[@]}" caelestia-shell-plugins-git
     # the end state must be: plugins build installed, repo shell gone (a later install can pull the repo shell back)
     inst caelestia-shell-plugins-git || { echo "caelestia-shell-plugins-git is not installed."; exit 1; }
@@ -2934,8 +3012,14 @@ step_plugins() {
     exit 75
   fi
   # load the new shell right away: stop the old one, then start the new one detached
-  caelestia shell -k || true
-  caelestia shell -d >/dev/null 2>&1      # its own log: qs log -c caelestia
+  if ! caelestia_restart; then
+    if [[ -n ${old:-} ]]; then
+      echo "The plugins build crashed at every start (3 tries): putting $old back so you keep a working shell."
+      plugins_rollback "$old"
+      exit 0   # end state: a working shell without plugins (the probe reports it as kept)
+    fi
+    echo "warning: the shell did not stay up after 3 starts (see: qs log -c caelestia)"
+  fi
   # dynamic colours: the choice is stored by caelestia (it survives reboots); also re-applied at every
   # Hyprland start through hypr-user.lua, so it stays enabled whatever happens to the state file
   local i ok=0

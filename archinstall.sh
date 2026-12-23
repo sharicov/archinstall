@@ -164,7 +164,7 @@ OLLAMA_PIN="0.40.14-1"
 # archpost.sh after the first boot, where you choose NVIDIA / Radeon / Intel or automatic detection.
 
 # Always installed by pacstrap (not selectable):
-BASE_PKGS="base linux linux-firmware zram-generator btrfs-progs grub efibootmgr grub-btrfs inotify-tools pacman-contrib networkmanager iwd wpa_supplicant iw wireless_tools wireless-regdb bluez bluez-utils modemmanager usb_modeswitch dialog vim nano sudo git base-devel openssh os-prober ntfs-3g"
+BASE_PKGS="base linux linux-firmware zram-generator btrfs-progs grub efibootmgr grub-btrfs inotify-tools pacman-contrib networkmanager iwd wpa_supplicant iw wireless_tools wireless-regdb bluez bluez-utils modemmanager usb_modeswitch dialog vim nano less sudo git base-devel openssh os-prober ntfs-3g"
 
 PKG_CATS=(vm gfx desktop mon game files netfs fs virt)
 declare -A CAT_TITLE=(
