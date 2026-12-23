@@ -699,6 +699,7 @@ mcconfig|mc_config: Midnight Commander for games and ROMs|on
 flightdeck|FlightDeck: Hyprland / Caelestia configuration manager (AUR)|on
 gliff|gliff: Hyprland remote desktop over SSH (built from source)|on
 dory|Dory 2.0: small local AI model Ollama cannot run yet (llama.cpp build, ~5 GB, optional)|off
+qwen4u|Uncensored Qwen 4 (Qwen4-35B-A3B Unbound): llama.cpp, 32 GB download, 8 GB+ GPU, optional|off
 mousepad|Mousepad text editor, default for text files|on
 signed|Signed: PDF editor from Omarchy (default for PDF files)|on
 lsw|LSW: Windows 11 in a VM with native Wayland windows (AUR lsw-bin)|on
@@ -791,14 +792,14 @@ wants_pkg docker            || nowant containers
 wants_pkg docker            || nowant carbonyl
 wants_pkg python-playwright || nowant playwright
 wants_pkg mc                || nowant mcconfig
-nowant dory                   # optional: only when you tick it
+nowant dory qwen4u            # optional: only when you tick them
 deferred_pkgs() { [[ -f $CHOICES ]] && sed -n 's/^defer=//p' "$CHOICES"; return 0; }
 [[ -n $(deferred_pkgs) ]]   || nowant deferred
 RAM_MB=$(awk '/^MemTotal/{print int($2/1024)}' /proc/meminfo)
 LOWRAM=0; (( RAM_MB < 4096 )) && LOWRAM=1
 if (( LOWRAM )); then
   # under 4 GB (e.g. 1.5 GB netbooks): no local AI, no VMs or containers, no long Qt/Rust builds; you can still tick them
-  nowant ollamapkg ollamagpu ollama llm dory containers lsw waydroid playwright themes100 hype gliff
+  nowant ollamapkg ollamagpu ollama llm dory qwen4u containers lsw waydroid playwright themes100 hype gliff
   FLIGHTDECK_PKG=astra-flightdeck-bin    # precompiled: building it needs more memory than this machine has
 fi
 # "caelestia install" pulls the repo caelestia-shell, which replaces the plugins build: the plugins step must run
@@ -941,7 +942,7 @@ pick() {  # pick "Title" "data" ARRAYNAME [BACK_LABEL]: 1 = Back (selection unch
 # bluetooth before keybinds: both append to hypr-user.lua and the keybind-menu loader line must stay the last one
 ORDER1=(gpu services snapper caelestia plugins bluetooth keybinds essentials tailscale tailremote pcaliases)
 # deferred first: the packages archinstall left for after the first login (Docker before containers, playwright, ...)
-ORDER2=(deferred mousepad trex signed lsw waydroid mpv flightdeck gliff mcconfig hype playwright themes100 containers carbonyl ollamapkg ollamagpu ollama llm opencode dory menus)
+ORDER2=(deferred mousepad trex signed lsw waydroid mpv flightdeck gliff mcconfig hype playwright themes100 containers carbonyl ollamapkg ollamagpu ollama llm opencode dory qwen4u menus)
 ORDER=("${ORDER1[@]}" "${ORDER2[@]}")
 phase_of() { local i; for i in "${ORDER2[@]}"; do [[ $i == "$1" ]] && { echo 2; return; }; done; echo 1; }
 declare -A TITLE=(
@@ -953,7 +954,7 @@ declare -A TITLE=(
   [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
   [llm]="web_chat_ollama scripts -> ~/llm"
   [keybinds]="keybind-menu (Hyprland shortcut menu)"  [pcaliases]="Screen lock commands (pclock ...)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"  [mousepad]="Mousepad (text editor)"  [signed]="Signed (PDF editor)"  [hype]="Hype (presentations)"  [themes100]="100 Omarchy themes"  [trex]="TRex (OCR and QR)"  [lsw]="LSW (Windows in a VM)"  [waydroid]="Waydroid (Android apps)"  [mpv]="mpv + HDR monitors"
-  [opencode]="opencode AI CLI"  [dory]="Dory 2.0 (local model, llama.cpp)"                   [plugins]="Caelestia shell plugins")
+  [opencode]="opencode AI CLI"  [dory]="Dory 2.0 (local model, llama.cpp)"  [qwen4u]="Uncensored Qwen 4 (llama.cpp)"                   [plugins]="Caelestia shell plugins")
 
 SEL_ORDER=("${ORDER[@]}")                                  # steps that get a decision now
 [[ $PHASE == 2 ]] && SEL_ORDER=("${ORDER2[@]}")            # phase 2 on its own decides about its own steps only
@@ -1617,6 +1618,35 @@ probe_dory() {
   elif [[ $(cat "$DORY_DIR/.archpost-build" 2>/dev/null) != "$DORY_COMMIT $b" ]]; then st dory partial "built, but not the tested commit or for another GPU backend: rebuild"
   elif [[ ! -f $DORY_UNIT || ! -x $HOME/.local/bin/dory-chat ]]; then st dory partial "built, service or launcher entry missing"
   else st dory ok "llama.cpp with Dory support (${b/rocm:/ROCm }), service dory (port $DORY_PORT)"; fi
+}
+# ── Qwen4-35B-A3B Unbound: an unofficial edit of Qwen 4 with most refusals removed (nokeepai on Hugging Face).
+# Runs with Arch's own llama.cpp (Vulkan backend), on demand like Dory: user service qwen4u, port 8082 (Dory has
+# 8081), launcher entries "Qwen 4 Unbound" / "Qwen stop", and the command  qwen  for a run in the terminal.
+# Big: 32 GB download (IQ4_XS), most of the GPU and a lot of RAM while it runs. Tested on an RX 6900 XT (16 GB).
+QWENU_REPO=nokeepai/Qwen4-35B-A3B-Unbound-GGUF
+QWENU_DIR=$HOME/models/unbound
+QWENU_PORT=8082
+QWENU_UNIT=$HOME/.config/systemd/user/qwen4u.service
+qwenu_plan() {   # "QUANT|CPU-OFFLOAD FLAGS|CONTEXT" for this PC, or "no REASON"; starting points from the guide
+  # (RAM limits a little under 16/24/32 GB: MemTotal of a 32 GB PC is about 31 GB)
+  local v=$(( ($(vram_mb) + 512) / 1024 )) r=$(( (RAM_MB + 512) / 1024 ))
+  if   (( v >= 24 )); then (( r >= 15 )) && echo "IQ4_XS||65536"                      || echo "no needs 16 GB RAM (this PC: $r GB)"
+  elif (( v >= 15 )); then (( r >= 30 )) && echo "IQ4_XS|--n-cpu-moe 20|65536"          || echo "no needs 32 GB RAM with a 16 GB card (this PC: $r GB)"
+  elif (( v >= 12 )); then (( r >= 22 )) && echo "IQ3_XXS|--n-cpu-moe 28|32768"         || echo "no needs 24 GB RAM with a 12 GB card (this PC: $r GB)"
+  elif (( v >= 8 ));  then (( r >= 30 )) && echo "IQ3_XXS|--cpu-moe|32768"              || echo "no needs 32 GB RAM with an 8 GB card (this PC: $r GB)"
+  else echo "no needs a graphics card with 8 GB or more (this PC: ${v} GB)"; fi
+}
+qwenu_aur_llama() { pacman -Qq 2>/dev/null | grep -E '^llama\.cpp' || true; }   # AUR builds clash with Arch's llama-cpp
+qwenu_model() { ls "$QWENU_DIR/$1"/*.gguf 2>/dev/null | sort | head -n1 || true; }   # the first file (-00001-of-) of a split model
+probe_qwen4u() {
+  local p q aur; p=$(qwenu_plan); q=${p%%[| ]*}; aur=$(qwenu_aur_llama | tr '\n' ' ')
+  if [[ -n $aur ]]; then
+    st qwen4u conflict "AUR llama.cpp package installed ($aur): it clashes with Arch's llama-cpp"
+    PCONF[qwen4u]=$'replace|Remove the AUR llama.cpp package and install Arch\'s llama-cpp + ggml-vulkan\nkeep|Keep it, skip this step'
+  elif [[ $q == no ]]; then st qwen4u ok "not suitable for this PC: ${p#no }"
+  elif [[ ! -s $QWENU_DIR/.archpost-verified ]]; then st qwen4u missing "not installed (would download $q, about 25-32 GB)"
+  elif [[ ! -f $QWENU_UNIT || ! -x $HOME/.local/bin/qwen-chat ]] || ! inst llama-cpp; then st qwen4u partial "model downloaded, llama.cpp, service or launcher entry missing"
+  else st qwen4u ok "$(<"$QWENU_DIR/.archpost-verified") verified, service qwen4u (port $QWENU_PORT)"; fi
 }
 probe_opencode() {
   if command -v opencode >/dev/null || [[ -x $HOME/.opencode/bin/opencode ]]; then st opencode ok "installed"; else st opencode missing "not installed"; fi
@@ -3015,8 +3045,69 @@ step_opencode() {
   command -v fish >/dev/null && fish -c "fish_add_path $HOME/.opencode/bin" || true
 }
 
+# ── on-demand local models (llama.cpp user services: dory, qwen4u). Each one gets "NAME" / "NAME stop" launcher
+# entries; starting one first frees the graphics memory: the other model services stop, Ollama unloads its models.
+LOCAL_MODEL_UNITS="dory qwen4u"
+model_launchers() {   # model_launchers ID UNIT PORT "Name" "Comment" "first-start note"
+  local id=$1 unit=$2 port=$3 name=$4 com=$5 note=$6
+  mkdir -p "$HOME/.local/bin" "$APPS_DIR"
+  cat > "$HOME/.local/bin/$id-chat" <<CHAT
+#!/bin/bash
+# $id-chat: free the graphics memory, start the $unit service (if needed), open its chat page. Stop: $id-stop
+url=http://127.0.0.1:$port
+for u in $LOCAL_MODEL_UNITS; do [[ \$u == $unit ]] || systemctl --user stop "\$u" 2>/dev/null; done
+command -v ollama >/dev/null && ollama ps 2>/dev/null | awk 'NR>1 {print \$1}' | xargs -r -n1 ollama stop 2>/dev/null
+systemctl --user start $unit
+for i in \$(seq 900); do
+  curl -sf "\$url/health" >/dev/null && exec xdg-open "\$url"
+  (( i == 3 )) && notify-send -a "$name" "$name" "Starting... ($note)" 2>/dev/null
+  systemctl --user is-failed --quiet $unit && { notify-send -u critical -a "$name" "$name failed to start" "journalctl --user -u $unit" 2>/dev/null; exit 1; }
+  sleep 2
+done
+notify-send -u critical -a "$name" "$name is not ready after 30 minutes" "journalctl --user -u $unit" 2>/dev/null; exit 1
+CHAT
+  cat > "$HOME/.local/bin/$id-stop" <<STOP
+#!/bin/bash
+# $id-stop: stop the $unit service and free its graphics memory
+systemctl --user stop $unit && notify-send -a "$name" "$name stopped" "Graphics memory is free again" 2>/dev/null
+STOP
+  chmod +x "$HOME/.local/bin/$id-chat" "$HOME/.local/bin/$id-stop"
+  printf '[Desktop Entry]\nType=Application\nName=%s\nComment=%s\nExec=%s\nIcon=applications-internet\nTerminal=false\nCategories=Utility;\n' \
+    "$name" "$com" "$HOME/.local/bin/$id-chat" > "$APPS_DIR/archpost-$id.desktop"
+  printf '[Desktop Entry]\nType=Application\nName=%s stop\nComment=Stop %s and free its graphics memory\nExec=%s\nIcon=process-stop\nTerminal=false\nCategories=Utility;\n' \
+    "${name%% *}" "$name" "$HOME/.local/bin/$id-stop" > "$APPS_DIR/archpost-$id-stop.desktop"
+}
+model_first_start() {   # model_first_start UNIT PORT "Name" MINUTES 'question' REGEX: start once, test, stop again
+  local unit=$1 port=$2 name=$3 max=$(( $4 * 12 )) q=$5 want=$6 i up=0 was=0 ans u
+  if ss -ltnH "sport = :$port" 2>/dev/null | grep -q . && ! systemctl --user is-active --quiet "$unit"; then
+    echo "Port $port is used by another program: $name is installed but not tested."
+    echo "   Free the port (ss -ltnp | grep :$port) or change --port in ~/.config/systemd/user/$unit.service."
+    exit 1
+  fi
+  systemctl --user is-active --quiet "$unit" && was=1
+  for u in $LOCAL_MODEL_UNITS; do [[ $u == "$unit" ]] || systemctl --user stop "$u" 2>/dev/null || true; done
+  if command -v ollama >/dev/null; then ollama ps 2>/dev/null | awk 'NR>1 {print $1}' | xargs -r -n1 ollama stop 2>/dev/null || true; fi
+  systemctl --user restart "$unit"
+  echo "   starting $name ..."
+  for (( i = 1; i <= max; i++ )); do
+    curl -sf "http://127.0.0.1:$port/health" >/dev/null && { up=1; break; }
+    systemctl --user is-failed --quiet "$unit" && break
+    (( i % 12 == 0 )) && echo "   still starting ($(( i / 12 )) min)"
+    sleep 5
+  done
+  if (( ! up )); then
+    echo "$name did not start. Its log:"; journalctl --user -u "$unit" -n 25 --no-pager 2>&1 | sed 's/^/   /' || true
+    systemctl --user stop "$unit" || true; exit 1
+  fi
+  ans=$(curl -sf "http://127.0.0.1:$port/v1/chat/completions" -H 'Content-Type: application/json' \
+        -d "{\"max_tokens\":300,\"messages\":[{\"role\":\"user\",\"content\":\"$q\"}]}" 2>/dev/null || true)
+  if grep -qE "\"content\":\"[^\"]*$want" <<<"$ans"; then echo "   test question answered correctly"
+  else echo "   warning: unexpected test answer: ${ans:0:200}"; fi
+  (( was )) || systemctl --user stop "$unit"
+}
+
 step_dory() {
-  local b t q ctx bin jobs dir ngl="" i up=0
+  local b t q ctx bin jobs dir ngl=""
   b=$(dory_backend); read -r q ctx <<<"$(dory_opts "$b")"; bin=$(dory_bin "$b")
   echo "Dory 2.0: building llama.cpp for ${b/rocm:/ROCm }, model $q, context $ctx"
   [[ $b == cpu ]] && echo "   (no ROCm-capable AMD GPU or CUDA found: CPU build. Slower, but it works.)"
@@ -3066,72 +3157,78 @@ RestartSec=5
 TimeoutStartSec=infinity
 UNIT
   systemctl --user daemon-reload
-  cat > "$HOME/.local/bin/dory-chat" <<'DC'
-#!/bin/bash
-# dory-chat: start the Dory 2.0 service (if needed) and open its chat page. Stop it with: dory-stop
-url=http://localhost:8081
-systemctl --user start dory
-for i in $(seq 900); do
-  curl -sf "$url/health" >/dev/null && exec xdg-open "$url"
-  (( i == 3 )) && notify-send -a Dory "Dory 2" "Starting... (the first start downloads the model, a few GB)" 2>/dev/null
-  systemctl --user is-failed --quiet dory && { notify-send -u critical -a Dory "Dory 2 failed to start" "journalctl --user -u dory" 2>/dev/null; exit 1; }
-  sleep 2
-done
-notify-send -u critical -a Dory "Dory 2 is not ready after 30 minutes" "journalctl --user -u dory" 2>/dev/null; exit 1
-DC
-  cat > "$HOME/.local/bin/dory-stop" <<'DS'
-#!/bin/bash
-# dory-stop: stop the Dory 2.0 service and free its graphics memory
-systemctl --user stop dory && notify-send -a Dory "Dory 2 stopped" "Graphics memory is free again" 2>/dev/null
-DS
-  chmod +x "$HOME/.local/bin/dory-chat" "$HOME/.local/bin/dory-stop"
-  cat > "$APPS_DIR/archpost-dory.desktop" <<DESK
-[Desktop Entry]
-Type=Application
-Name=Dory 2
-Comment=Local Dory 2.0 AI model in the browser (llama.cpp)
-Exec=$HOME/.local/bin/dory-chat
-Icon=applications-internet
-Terminal=false
-Categories=Utility;
-DESK
-  cat > "$APPS_DIR/archpost-dory-stop.desktop" <<DESK
-[Desktop Entry]
-Type=Application
-Name=Dory stop
-Comment=Stop Dory 2 and free its graphics memory
-Exec=$HOME/.local/bin/dory-stop
-Icon=process-stop
-Terminal=false
-Categories=Utility;
-DESK
+  model_launchers dory dory "$DORY_PORT" "Dory 2" "Local Dory 2.0 AI model in the browser (llama.cpp)" "the first start downloads the model, a few GB"
   # first start: downloads the model (a few GB), then one test question; stopped again afterwards
-  if ss -ltnH "sport = :$DORY_PORT" 2>/dev/null | grep -q . && ! systemctl --user is-active --quiet dory; then
-    echo "Port $DORY_PORT is used by another program: Dory is installed but not tested."
-    echo "   Free the port (ss -ltnp | grep :$DORY_PORT) or change --port in $DORY_UNIT."
-    exit 1
-  fi
-  local was_active=0; systemctl --user is-active --quiet dory && was_active=1
-  systemctl --user restart dory
-  echo "   starting Dory (the first start downloads $DORY_HF:$q) ..."
-  for (( i = 1; i <= 360; i++ )); do        # up to 30 minutes
-    curl -sf "http://127.0.0.1:$DORY_PORT/health" >/dev/null && { up=1; break; }
-    systemctl --user is-failed --quiet dory && break
-    (( i % 12 == 0 )) && echo "   still starting ($(( i / 12 )) min; downloaded so far: $(du -sch "$HOME/.cache/llama.cpp" "$HOME/.cache/huggingface" 2>/dev/null | tail -n1 | cut -f1))"
-    sleep 5
-  done
-  if (( ! up )); then
-    echo "Dory did not start. Its log:"; journalctl --user -u dory -n 25 --no-pager 2>&1 | sed 's/^/   /' || true
-    systemctl --user stop dory || true; exit 1
-  fi
-  local ans
-  ans=$(curl -sf "http://127.0.0.1:$DORY_PORT/v1/chat/completions" -H 'Content-Type: application/json' \
-        -d '{"model":"dory2","max_tokens":300,"messages":[{"role":"user","content":"A train covers 180 km in 2.5 hours. What is its average speed?"}]}' 2>/dev/null \
-        || true)
-  if grep -q '"content":"[^"]*72' <<<"$ans"; then echo "   test question answered correctly (72 km/h)"
-  else echo "   warning: unexpected test answer: ${ans:0:200}"; fi
-  (( was_active )) || systemctl --user stop dory
+  echo "   the first start downloads $DORY_HF:$q (about 3-5 GB, up to 30 minutes)"
+  model_first_start dory "$DORY_PORT" "Dory 2" 30 'A train covers 180 km in 2.5 hours. What is its average speed?' '72'
   echo "Dory 2 ready: launcher entry \"Dory 2\" (or dory-chat) starts it and opens http://localhost:$DORY_PORT; \"Dory stop\" (dory-stop) frees the graphics memory."
+}
+
+step_qwen4u() {
+  local p q off ctx free model aur n
+  p=$(qwenu_plan); IFS='|' read -r q off ctx <<<"$p"; q=${q%% *}
+  if [[ $q == no ]]; then echo "Uncensored Qwen 4 skipped: it ${p#no }."; exit 0; fi
+  echo "Uncensored Qwen 4 (Qwen4-35B-A3B Unbound): model $q, ${off:-everything on the GPU}, context $ctx, port $QWENU_PORT"
+  free=$(df --output=avail -BG "$HOME" | tail -n1 | tr -dc 0-9)
+  if [[ ! -s $QWENU_DIR/.archpost-verified ]] && (( free < 50 )); then
+    echo "Only $free GB free in your home: the model needs about 32 GB, aim for 50 GB free."; exit 1
+  fi
+  aur=$(qwenu_aur_llama)
+  if [[ -n $aur ]]; then
+    [[ ${RES[qwen4u]:-} == replace ]] || { echo "AUR llama.cpp package installed ($aur): skipped (it clashes with Arch's llama-cpp)."; exit 0; }
+    echo "Removing the AUR package: $aur"; sudo pacman -Rdd --noconfirm $aur
+  fi
+  # Arch's own llama.cpp with the Vulkan backend (works on AMD, NVIDIA and Intel); hf = the Hugging Face downloader
+  local miss; miss=$(pacman -T llama-cpp ggml-vulkan python-huggingface-hub 2>/dev/null || true)
+  [[ -n $miss ]] && sudo pacman -S --needed --noconfirm $miss
+  llama-server --list-devices 2>&1 | sed 's/^/   /' || true
+  llama-server --list-devices 2>&1 | grep -q '^ *Vulkan0' || echo "   warning: no Vulkan GPU found by llama.cpp: it will be very slow (reboot if Mesa or the kernel was just updated)"
+  # download (resumes: an interrupted run continues), then the checksums in a separate download: named together
+  # with --include, the model files would be skipped
+  mkdir -p "$QWENU_DIR"
+  if [[ $(cat "$QWENU_DIR/.archpost-verified" 2>/dev/null) != "$q" ]]; then
+    for n in 1 2; do
+      echo "   downloading $q from $QWENU_REPO (about 25-32 GB; the HF_TOKEN warning can be ignored)"
+      for _ in 1 2 3; do hf download "$QWENU_REPO" --include "$q/*.gguf" --local-dir "$QWENU_DIR" && break; sleep 10; done
+      hf download "$QWENU_REPO" SHA256SUMS.txt --local-dir "$QWENU_DIR"
+      grep -q "$q/" "$QWENU_DIR/SHA256SUMS.txt" || { echo "SHA256SUMS.txt lists no $q files: check $QWENU_REPO"; exit 1; }
+      echo "   checking the files (sha256)"
+      local bad; bad=$(cd "$QWENU_DIR" && grep "$q/" SHA256SUMS.txt | sha256sum -c 2>/dev/null | awk -F': ' '$2 != "OK" {print $1}' || true)
+      [[ -z $bad ]] && { echo "$q" > "$QWENU_DIR/.archpost-verified"; break; }
+      echo "   damaged: $bad"
+      (( n == 2 )) && { echo "The files are still damaged after a second download."; exit 1; }
+      (cd "$QWENU_DIR" && rm -f -- $bad)
+    done
+  else
+    echo "   $q already downloaded and verified"
+  fi
+  model=$(qwenu_model "$q"); [[ -n $model ]] || { echo "No $q model file in $QWENU_DIR/$q."; exit 1; }
+  local args="-m $model --jinja -ngl 99 -ot per_layer_token_embd=CPU $off -fa on -c $ctx -ctk q8_0 -ctv q8_0 --parallel 1 --temp 0.7 --top-p 0.95 --top-k 20 --repeat-penalty 1.0 --reasoning off --host 127.0.0.1 --port $QWENU_PORT"
+  mkdir -p "${QWENU_UNIT%/*}" "$HOME/.local/bin"
+  cat > "$QWENU_UNIT" <<UNIT
+[Unit]
+Description=Uncensored Qwen 4 (Qwen4-35B-A3B Unbound, llama.cpp, port $QWENU_PORT)
+
+[Service]
+ExecStart=/usr/bin/llama-server $args
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=15min
+UNIT
+  systemctl --user daemon-reload
+  # qwen: the same model in this terminal (Ctrl+C stops it); extra options go at the end: qwen --reasoning on
+  cat > "$HOME/.local/bin/qwen" <<QW
+#!/bin/bash
+# qwen [llama-server options]: uncensored Qwen 4 in this terminal, chat at http://127.0.0.1:$QWENU_PORT (Ctrl+C stops it)
+systemctl --user stop qwen4u 2>/dev/null
+exec /usr/bin/llama-server $args "\$@"
+QW
+  chmod +x "$HOME/.local/bin/qwen"
+  model_launchers qwen qwen4u "$QWENU_PORT" "Qwen 4 Unbound" "Uncensored local Qwen 4 in the browser (llama.cpp)" "loading about 30 GB takes a minute or two"
+  model_first_start qwen4u "$QWENU_PORT" "Qwen 4 Unbound" 15 'What is 17 + 25? Reply with the number only.' '42'
+  echo "Uncensored Qwen 4 ready: launcher entry \"Qwen 4 Unbound\" (or qwen-chat) starts it and opens http://127.0.0.1:$QWENU_PORT;"
+  echo "   \"Qwen stop\" (qwen-stop) frees the memory; qwen runs it in a terminal (qwen --reasoning on, qwen --n-cpu-moe 18 ...)."
+  echo "   It is less likely to warn about danger: double-check anything about medicine, law, chemicals or electricity."
 }
 
 plugins_rollback() {   # plugins_rollback caelestia-shell-git: plugins build out, the previous shell back in
