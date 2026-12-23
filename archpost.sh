@@ -3220,14 +3220,14 @@ step_qwen4u() {
   else
     echo "   web search skipped: this llama.cpp has no --mcp-servers-config (update the system, then run this step again)"
   fi
-  local args="-m $model --jinja -ngl 99 -ot per_layer_token_embd=CPU $off -fa on -c $ctx -ctk q8_0 -ctv q8_0 --parallel 1 --temp 0.7 --top-p 0.95 --top-k 20 --repeat-penalty 1.0 --reasoning off --host 127.0.0.1 --port $QWENU_PORT${mcp:+ $mcp}"
+  local args="-m $model --jinja -ngl 99 -ot per_layer_token_embd=CPU $off -fa on -c $ctx -ctk q8_0 -ctv q8_0 --parallel 1 --temp 0.7 --top-p 0.95 --top-k 20 --repeat-penalty 1.0 --reasoning off --host 127.0.0.1 --port $QWENU_PORT"
   mkdir -p "${QWENU_UNIT%/*}" "$HOME/.local/bin"
   cat > "$QWENU_UNIT" <<UNIT
 [Unit]
 Description=Uncensored Qwen 4 (Qwen4-35B-A3B Unbound, llama.cpp, port $QWENU_PORT)
 
 [Service]
-ExecStart=/usr/bin/llama-server $args
+ExecStart=/usr/bin/llama-server $args${mcp:+ $mcp}
 Restart=on-failure
 RestartSec=5
 TimeoutStartSec=15min
@@ -3241,10 +3241,17 @@ systemctl --user stop qwen4u 2>/dev/null
 exec /usr/bin/llama-server $args "\$@"
 QW
   chmod +x "$HOME/.local/bin/qwen"
+  # qwen_internet: the same plus the web search tool (the launcher entry / service always has it)
+  rm -f "$HOME/.local/bin/qwen_internet"
+  if [[ -n $mcp ]]; then
+    printf '#!/bin/bash\n# qwen_internet [options]: qwen with web search (DuckDuckGo tool server, %s)\nexec "$HOME/.local/bin/qwen" %s "$@"\n' "$QWENU_MCP" "$mcp" > "$HOME/.local/bin/qwen_internet"
+    chmod +x "$HOME/.local/bin/qwen_internet"
+  fi
   model_launchers qwen qwen4u "$QWENU_PORT" "Qwen 4 Unbound" "Uncensored local Qwen 4 in the browser (llama.cpp)" "loading about 30 GB takes a minute or two"
   model_first_start qwen4u "$QWENU_PORT" "Qwen 4 Unbound" 15 'What is 17 + 25? Reply with the number only.' '42'
   echo "Uncensored Qwen 4 ready: launcher entry \"Qwen 4 Unbound\" (or qwen-chat) starts it and opens http://127.0.0.1:$QWENU_PORT;"
-  echo "   \"Qwen stop\" (qwen-stop) frees the memory; qwen runs it in a terminal (qwen --reasoning on, qwen --n-cpu-moe 18 ...)."
+  echo "   \"Qwen stop\" (qwen-stop) frees the memory; qwen runs it in a terminal without internet, qwen_internet with web search"
+  echo "   (options go at the end: qwen --reasoning on, qwen --n-cpu-moe 18 ...)."
   [[ -n $mcp ]] && echo "   Web search: ask something current in the chat; the model calls the DuckDuckGo tool (more tools: $QWENU_MCP)."
   echo "   It is less likely to warn about danger: double-check anything about medicine, law, chemicals or electricity."
 }
