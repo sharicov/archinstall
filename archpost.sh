@@ -698,6 +698,7 @@ bluetooth|Bluetooth: service, blueman tray applet (autostart), Caelestia shell r
 mcconfig|mc_config: Midnight Commander for games and ROMs|on
 flightdeck|FlightDeck: Hyprland / Caelestia configuration manager (AUR)|on
 gliff|gliff: Hyprland remote desktop over SSH (built from source)|on
+dory|Dory 2.0: small local AI model Ollama cannot run yet (llama.cpp build, ~5 GB, optional)|off
 mousepad|Mousepad text editor, default for text files|on
 signed|Signed: PDF editor from Omarchy (default for PDF files)|on
 lsw|LSW: Windows 11 in a VM with native Wayland windows (AUR lsw-bin)|on
@@ -790,13 +791,14 @@ wants_pkg docker            || nowant containers
 wants_pkg docker            || nowant carbonyl
 wants_pkg python-playwright || nowant playwright
 wants_pkg mc                || nowant mcconfig
+nowant dory                   # optional: only when you tick it
 deferred_pkgs() { [[ -f $CHOICES ]] && sed -n 's/^defer=//p' "$CHOICES"; return 0; }
 [[ -n $(deferred_pkgs) ]]   || nowant deferred
 RAM_MB=$(awk '/^MemTotal/{print int($2/1024)}' /proc/meminfo)
 LOWRAM=0; (( RAM_MB < 4096 )) && LOWRAM=1
 if (( LOWRAM )); then
   # under 4 GB (e.g. 1.5 GB netbooks): no local AI, no VMs or containers, no long Qt/Rust builds; you can still tick them
-  nowant ollamapkg ollamagpu ollama llm containers lsw waydroid playwright themes100 hype gliff
+  nowant ollamapkg ollamagpu ollama llm dory containers lsw waydroid playwright themes100 hype gliff
   FLIGHTDECK_PKG=astra-flightdeck-bin    # precompiled: building it needs more memory than this machine has
 fi
 # "caelestia install" pulls the repo caelestia-shell, which replaces the plugins build: the plugins step must run
@@ -939,7 +941,7 @@ pick() {  # pick "Title" "data" ARRAYNAME [BACK_LABEL]: 1 = Back (selection unch
 # bluetooth before keybinds: both append to hypr-user.lua and the keybind-menu loader line must stay the last one
 ORDER1=(gpu services snapper caelestia plugins bluetooth keybinds essentials tailscale tailremote pcaliases)
 # deferred first: the packages archinstall left for after the first login (Docker before containers, playwright, ...)
-ORDER2=(deferred mousepad trex signed lsw waydroid mpv flightdeck gliff mcconfig hype playwright themes100 containers carbonyl ollamapkg ollamagpu ollama llm opencode menus)
+ORDER2=(deferred mousepad trex signed lsw waydroid mpv flightdeck gliff mcconfig hype playwright themes100 containers carbonyl ollamapkg ollamagpu ollama llm opencode dory menus)
 ORDER=("${ORDER1[@]}" "${ORDER2[@]}")
 phase_of() { local i; for i in "${ORDER2[@]}"; do [[ $i == "$1" ]] && { echo 2; return; }; done; echo 1; }
 declare -A TITLE=(
@@ -951,7 +953,7 @@ declare -A TITLE=(
   [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
   [llm]="web_chat_ollama scripts -> ~/llm"
   [keybinds]="keybind-menu (Hyprland shortcut menu)"  [pcaliases]="Screen lock commands (pclock ...)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"  [mousepad]="Mousepad (text editor)"  [signed]="Signed (PDF editor)"  [hype]="Hype (presentations)"  [themes100]="100 Omarchy themes"  [trex]="TRex (OCR and QR)"  [lsw]="LSW (Windows in a VM)"  [waydroid]="Waydroid (Android apps)"  [mpv]="mpv + HDR monitors"
-  [opencode]="opencode AI CLI"                   [plugins]="Caelestia shell plugins")
+  [opencode]="opencode AI CLI"  [dory]="Dory 2.0 (local model, llama.cpp)"                   [plugins]="Caelestia shell plugins")
 
 SEL_ORDER=("${ORDER[@]}")                                  # steps that get a decision now
 [[ $PHASE == 2 ]] && SEL_ORDER=("${ORDER2[@]}")            # phase 2 on its own decides about its own steps only
@@ -1568,6 +1570,54 @@ probe_tailscale() {
   else st tailscale partial "enabled, not logged in (tailscale up)"; fi
 }
 
+# ── Dory 2.0 (NVIDIA Nemotron-Labs Dory2.0-4B): a small local model that Ollama cannot load yet. Built from a
+# llama.cpp branch with Dory support (llama.cpp PR 32766), pinned to the commit that was tested (RX 6900 XT, ROCm,
+# Dec 2026). Runs as a user service that is NOT started at login (it shares the graphics memory with Ollama):
+# the launcher entry "Dory 2" starts it and opens the chat, "Dory stop" frees the memory again.
+# Drop this step once a normal llama.cpp / Ollama release supports Dory 2.0.
+DORY_REPO=https://github.com/shan18/llama.cpp.git
+DORY_BRANCH=nemotron-academia
+DORY_COMMIT=c7a2009584dce855eb7dece379010e89f1ceb521
+DORY_DIR=$HOME/llama.cpp-dory
+DORY_HF=netprojects/Nemotron-Labs-Dory2.0-4B-GGUF
+DORY_PORT=8081
+DORY_UNIT=$HOME/.config/systemd/user/dory.service
+amd_gfx_target() {   # gfx code of the first ROCm-capable AMD GPU, e.g. gfx1030 (6900 XT); empty if none
+  local f v t
+  if [[ -x /opt/rocm/bin/rocminfo ]]; then
+    t=$(/opt/rocm/bin/rocminfo 2>/dev/null | grep -oE '\bgfx[0-9a-f]{3,4}\b' | grep -v '^gfx000$' | head -n1 || true)
+    [[ -n $t ]] && { echo "$t"; return; }
+  fi
+  for f in /sys/class/kfd/kfd/topology/nodes/*/properties; do   # gfx_target_version 100300 -> gfx1030, 90010 -> gfx90a
+    [[ -r $f ]] || continue
+    v=$(awk '$1=="gfx_target_version"{print $2}' "$f"); (( ${v:-0} >= 90000 )) || continue
+    printf 'gfx%d%x%x\n' $(( v / 10000 )) $(( v / 100 % 100 )) $(( v % 100 )); return
+  done
+}
+dory_backend() {   # rocm:gfxNNNN | cuda | cpu
+  local c t; c=$(gpu_class 2>/dev/null || true)
+  if [[ $c == radeon ]] && t=$(amd_gfx_target) && [[ -n $t ]]; then echo "rocm:$t"
+  elif [[ $c == nvidia && -x /opt/cuda/bin/nvcc ]]; then echo cuda
+  else echo cpu; fi
+}
+dory_opts() {   # model file and context by memory: Q8_0 (4.4 GB) needs ~8 GB VRAM with a 32K context
+  local b=$1 v=$(( ($(vram_mb) + 512) / 1024 )) r=$(( (RAM_MB + 512) / 1024 ))
+  if [[ $b != cpu ]]; then
+    if   (( v >= 10 )); then echo "Q8_0 32768"
+    elif (( v >= 8 ));  then echo "Q8_0 16384"
+    elif (( v >= 6 ));  then echo "Q4_K_M 16384"
+    else                     echo "Q4_K_M 8192"; fi
+  elif (( r >= 16 )); then echo "Q4_K_M 16384"
+  else                     echo "Q4_K_M 8192"; fi
+}
+dory_bin() { [[ $1 == cpu ]] && echo "$DORY_DIR/build-cpu/bin/llama-server" || echo "$DORY_DIR/build/bin/llama-server"; }
+probe_dory() {
+  local b; b=$(dory_backend)
+  if [[ ! -x $(dory_bin "$b") ]]; then st dory missing "not installed (would build for: ${b/rocm:/ROCm }; Ollama cannot run Dory 2.0 yet)"
+  elif [[ $(cat "$DORY_DIR/.archpost-build" 2>/dev/null) != "$DORY_COMMIT $b" ]]; then st dory partial "built, but not the tested commit or for another GPU backend: rebuild"
+  elif [[ ! -f $DORY_UNIT || ! -x $HOME/.local/bin/dory-chat ]]; then st dory partial "built, service or launcher entry missing"
+  else st dory ok "llama.cpp with Dory support (${b/rocm:/ROCm }), service dory (port $DORY_PORT)"; fi
+}
 probe_opencode() {
   if command -v opencode >/dev/null || [[ -x $HOME/.opencode/bin/opencode ]]; then st opencode ok "installed"; else st opencode missing "not installed"; fi
 }
@@ -2963,6 +3013,125 @@ step_opencode() {
     curl -fsSL https://opencode.ai/v2/install | bash || yay -S --needed "${YAY_OPTS[@]}" opencode
   fi
   command -v fish >/dev/null && fish -c "fish_add_path $HOME/.opencode/bin" || true
+}
+
+step_dory() {
+  local b t q ctx bin jobs dir ngl="" i up=0
+  b=$(dory_backend); read -r q ctx <<<"$(dory_opts "$b")"; bin=$(dory_bin "$b")
+  echo "Dory 2.0: building llama.cpp for ${b/rocm:/ROCm }, model $q, context $ctx"
+  [[ $b == cpu ]] && echo "   (no ROCm-capable AMD GPU or CUDA found: CPU build. Slower, but it works.)"
+  # packages: only the missing ones (no -y: the system was updated at the start, a partial upgrade is never done here)
+  local -a need=(base-devel git cmake openssl curl)
+  [[ $b == rocm:* ]] && need+=(rocminfo hip-runtime-amd rocblas hipblas rocsolver)
+  local miss; miss=$(pacman -T "${need[@]}" 2>/dev/null || true)
+  [[ -n $miss ]] && sudo pacman -S --needed --noconfirm $miss
+  [[ $b == rocm:* ]] && { t=$(amd_gfx_target); b="rocm:$t"; }      # rocminfo may only now be installed
+  # source: the pinned commit of the branch with Dory support
+  if [[ -e $DORY_DIR && ! -d $DORY_DIR/.git ]]; then
+    echo "   $DORY_DIR exists but is not a git checkout: moved to $DORY_DIR.bak.$(date +%s)"; mv "$DORY_DIR" "$DORY_DIR.bak.$(date +%s)"
+  fi
+  if [[ ! -d $DORY_DIR/.git ]]; then git clone --branch "$DORY_BRANCH" "$DORY_REPO" "$DORY_DIR"
+  elif [[ $(git -C "$DORY_DIR" rev-parse HEAD) != "$DORY_COMMIT" ]]; then git -C "$DORY_DIR" fetch origin "$DORY_BRANCH"; fi
+  git -C "$DORY_DIR" -c advice.detachedHead=false checkout --detach "$DORY_COMMIT"
+  # build (skipped when the same commit is already built for the same backend)
+  if [[ -x $bin && $(cat "$DORY_DIR/.archpost-build" 2>/dev/null) == "$DORY_COMMIT $b" ]]; then
+    echo "   already built: $bin"
+  else
+    jobs=$(( RAM_MB / 1536 )); (( jobs < 1 )) && jobs=1; (( jobs > $(nproc) )) && jobs=$(nproc)
+    dir=${bin%/bin/llama-server}
+    rm -rf "$dir"                               # a build from another ROCm version or backend breaks on reuse
+    case $b in
+      rocm:*) HIPCXX=/opt/rocm/lib/llvm/bin/clang HIP_PATH=/opt/rocm cmake -S "$DORY_DIR" -B "$dir" -DGGML_HIP=ON -DGPU_TARGETS="${b#rocm:}" -DCMAKE_BUILD_TYPE=Release ;;
+      cuda)   PATH=/opt/cuda/bin:$PATH cmake -S "$DORY_DIR" -B "$dir" -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release ;;
+      *)      cmake -S "$DORY_DIR" -B "$dir" -DCMAKE_BUILD_TYPE=Release ;;
+    esac
+    echo "   building with $jobs jobs (about 5 minutes on an 8-core CPU; 'loop not unrolled' warnings are harmless)"
+    cmake --build "$dir" --target llama-server --parallel "$jobs"
+    [[ -x $bin ]] || { echo "llama-server was not built."; exit 1; }
+    echo "$DORY_COMMIT $b" > "$DORY_DIR/.archpost-build"
+  fi
+  "$bin" --list-devices 2>&1 | sed 's/^/   /' || true
+  [[ $b == cpu ]] || ngl="-ngl 999"
+  # user service: started on demand only (not at login), so it never takes graphics memory from Ollama unasked
+  mkdir -p "${DORY_UNIT%/*}" "$HOME/.local/bin" "$APPS_DIR"
+  cat > "$DORY_UNIT" <<UNIT
+[Unit]
+Description=Dory 2.0 local model (llama.cpp, port $DORY_PORT)
+
+[Service]
+WorkingDirectory=$DORY_DIR
+ExecStart=$bin -hf $DORY_HF:$q --host 127.0.0.1 --port $DORY_PORT --alias dory2 --jinja --reasoning off -fa on $ngl -c $ctx -np 1 -b 512 -ub 512 --no-context-shift --temp 1.0 --top-p 0.95 --top-k 0 --min-p 0 --override-kv dory2.num_loops=int:2
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=infinity
+UNIT
+  systemctl --user daemon-reload
+  cat > "$HOME/.local/bin/dory-chat" <<'DC'
+#!/bin/bash
+# dory-chat: start the Dory 2.0 service (if needed) and open its chat page. Stop it with: dory-stop
+url=http://localhost:8081
+systemctl --user start dory
+for i in $(seq 900); do
+  curl -sf "$url/health" >/dev/null && exec xdg-open "$url"
+  (( i == 3 )) && notify-send -a Dory "Dory 2" "Starting... (the first start downloads the model, a few GB)" 2>/dev/null
+  systemctl --user is-failed --quiet dory && { notify-send -u critical -a Dory "Dory 2 failed to start" "journalctl --user -u dory" 2>/dev/null; exit 1; }
+  sleep 2
+done
+notify-send -u critical -a Dory "Dory 2 is not ready after 30 minutes" "journalctl --user -u dory" 2>/dev/null; exit 1
+DC
+  cat > "$HOME/.local/bin/dory-stop" <<'DS'
+#!/bin/bash
+# dory-stop: stop the Dory 2.0 service and free its graphics memory
+systemctl --user stop dory && notify-send -a Dory "Dory 2 stopped" "Graphics memory is free again" 2>/dev/null
+DS
+  chmod +x "$HOME/.local/bin/dory-chat" "$HOME/.local/bin/dory-stop"
+  cat > "$APPS_DIR/archpost-dory.desktop" <<DESK
+[Desktop Entry]
+Type=Application
+Name=Dory 2
+Comment=Local Dory 2.0 AI model in the browser (llama.cpp)
+Exec=$HOME/.local/bin/dory-chat
+Icon=applications-internet
+Terminal=false
+Categories=Utility;
+DESK
+  cat > "$APPS_DIR/archpost-dory-stop.desktop" <<DESK
+[Desktop Entry]
+Type=Application
+Name=Dory stop
+Comment=Stop Dory 2 and free its graphics memory
+Exec=$HOME/.local/bin/dory-stop
+Icon=process-stop
+Terminal=false
+Categories=Utility;
+DESK
+  # first start: downloads the model (a few GB), then one test question; stopped again afterwards
+  if ss -ltnH "sport = :$DORY_PORT" 2>/dev/null | grep -q . && ! systemctl --user is-active --quiet dory; then
+    echo "Port $DORY_PORT is used by another program: Dory is installed but not tested."
+    echo "   Free the port (ss -ltnp | grep :$DORY_PORT) or change --port in $DORY_UNIT."
+    exit 1
+  fi
+  local was_active=0; systemctl --user is-active --quiet dory && was_active=1
+  systemctl --user restart dory
+  echo "   starting Dory (the first start downloads $DORY_HF:$q) ..."
+  for (( i = 1; i <= 360; i++ )); do        # up to 30 minutes
+    curl -sf "http://127.0.0.1:$DORY_PORT/health" >/dev/null && { up=1; break; }
+    systemctl --user is-failed --quiet dory && break
+    (( i % 12 == 0 )) && echo "   still starting ($(( i / 12 )) min; downloaded so far: $(du -sch "$HOME/.cache/llama.cpp" "$HOME/.cache/huggingface" 2>/dev/null | tail -n1 | cut -f1))"
+    sleep 5
+  done
+  if (( ! up )); then
+    echo "Dory did not start. Its log:"; journalctl --user -u dory -n 25 --no-pager 2>&1 | sed 's/^/   /' || true
+    systemctl --user stop dory || true; exit 1
+  fi
+  local ans
+  ans=$(curl -sf "http://127.0.0.1:$DORY_PORT/v1/chat/completions" -H 'Content-Type: application/json' \
+        -d '{"model":"dory2","max_tokens":300,"messages":[{"role":"user","content":"A train covers 180 km in 2.5 hours. What is its average speed?"}]}' 2>/dev/null \
+        || true)
+  if grep -q '"content":"[^"]*72' <<<"$ans"; then echo "   test question answered correctly (72 km/h)"
+  else echo "   warning: unexpected test answer: ${ans:0:200}"; fi
+  (( was_active )) || systemctl --user stop dory
+  echo "Dory 2 ready: launcher entry \"Dory 2\" (or dory-chat) starts it and opens http://localhost:$DORY_PORT; \"Dory stop\" (dory-stop) frees the graphics memory."
 }
 
 plugins_rollback() {   # plugins_rollback caelestia-shell-git: plugins build out, the previous shell back in
