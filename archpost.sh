@@ -43,7 +43,7 @@ set -u
 AUTO=1 FIRSTRUN=0 MODE_FORCE="" YES=0 UPDATE=0 PHASE=both BG="" BACKGROUND=0 PLAN_FILE="" STATUS=0 REPORT=0 ATTACH=0 FAIL_WAIT=""
 while (($#)); do case $1 in
   --ask) AUTO=0 ;; --firstrun) FIRSTRUN=1 ;; --fresh) MODE_FORCE=fresh ;; --existing) MODE_FORCE=existing ;;
-  --yes) YES=1 ;; --update) UPDATE=1 ;;
+  --yes) YES=1 ;; --update) UPDATE=1 ;; --no-sysupdate) NO_SYSUPDATE=1 ;;
   --phase) PHASE=${2:-}; shift ;; --phase=*) PHASE=${1#*=} ;;
   --no-background|--fg) BG=0 ;; --bg) BG=1 ;; --background) BACKGROUND=1 ;; --plan) PLAN_FILE=${2:-}; shift ;; --status) STATUS=1 ;; --report) REPORT=1 ;; --attach) ATTACH=1 ;;
   -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
@@ -2475,7 +2475,7 @@ EOF
     echo "hypr-user.lua syntax OK"
   fi
 
-  sudo pacman -Syu --noconfirm   # keep Qt/quickshell in sync before AUR builds
+  (( ${SYS_UPDATED:-0} )) || sudo pacman -Syu --noconfirm   # keep Qt/quickshell in sync before AUR builds
   caelestia_install_auto
 
   local H=$HOME/.config/hypr T=$HOME/.local/state/caelestia/dots/hypr
@@ -3747,11 +3747,35 @@ SH
   sudo -n nice -n 10 bash "$RUNDIR/prefetch.sh" <<<"$urls" >>"$RUNDIR/prefetch.log" 2>&1 &
 }
 
+# Full system update (official repos) before any step installs or builds something: installing new packages on an
+# out-of-date system is a partial upgrade, and AUR builds against old Qt/libraries break after the next update.
+# Once per run, and skipped when one finished in the last 2 hours (phase 2 right after phase 1). AUR packages are not
+# updated here (yay -Syu can start long builds and ask questions): the steps update what they need.
+SYSUPD_STAMP=$HOME/.local/state/archpost/last-sysupdate
+system_update() {
+  (( ${NO_SYSUPDATE:-0} )) && { echo "System update skipped (--no-sysupdate)."; return 0; }
+  if [[ -f $SYSUPD_STAMP ]] && (( $(date +%s) - $(stat -c %Y "$SYSUPD_STAMP") < 7200 )); then
+    SYS_UPDATED=1; export SYS_UPDATED; return 0
+  fi
+  net_ok || { echo "No internet connection: system update skipped."; return 0; }
+  printf '\n%s── System update (pacman -Syu) before the steps ──%s\n' "$C_B" "$C_0"
+  local kbefore; kbefore=$(pacman -Q linux 2>/dev/null | awk '{print $2}')
+  if sudo pacman -Syu --noconfirm 2>&1 | tee -a "$LOGDIR/sysupdate.log"; [[ ${PIPESTATUS[0]} == 0 ]]; then
+    mkdir -p "${SYSUPD_STAMP%/*}"; touch "$SYSUPD_STAMP"; SYS_UPDATED=1; export SYS_UPDATED
+    [[ -n $kbefore && $(pacman -Q linux 2>/dev/null | awk '{print $2}') != "$kbefore" ]] && \
+      echo "${C_Y}The kernel was updated: reboot after this run.${C_0}"
+  else
+    echo "${C_Y}warning: the system update failed (log: $LOGDIR/sysupdate.log). The steps run anyway; run  sudo pacman -Syu  yourself to see why.${C_0}"
+  fi
+  return 0
+}
+
 case $PHASE in 1|both) RUN_ORDER=("${ORDER1[@]}"); PH_LABEL="Phase 1 · " ;; 2) RUN_ORDER=("${ORDER2[@]}"); PH_LABEL="Phase 2 · " ;; esac
 [[ $PHASE == 1 ]] && PH_LABEL="Phase 1 · "
 ensure_qt_backend || true      # decided once, so no build ever asks which Qt multimedia backend to use
 [[ $PHASE == 2 ]] && new_logdir 2 || new_logdir 1
 ensure_build_speed || true
+system_update || true
 (( BACKGROUND )) || ai_helper_start || true
 (( BACKGROUND )) || start_prefetch || true
 run_steps
