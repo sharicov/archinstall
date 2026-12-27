@@ -3770,12 +3770,40 @@ system_update() {
   return 0
 }
 
+# Caelestia dots update after the system update: "caelestia update" fetches the dots branch the CLI follows
+# (cli.json, "main" if unset), installs new packages, copies changed config files and restarts the shell. It shows an
+# interactive review screen, so it only runs in a foreground run and only when the dots branch has new commits;
+# a background run just says so. A non-interactive option is used when the installed CLI has one.
+caelestia_dots_update() {
+  (( ${NO_SYSUPDATE:-0} )) && return 0
+  command -v caelestia >/dev/null && [[ -d $CAEL_DOTS/.git ]] || return 0
+  caelestia update -h >/dev/null 2>&1 || return 0
+  local br behind yes=""
+  br=$(cael_branch)
+  git -C "$CAEL_DOTS" fetch -q origin "$br" 2>/dev/null || return 0
+  behind=$(git -C "$CAEL_DOTS" rev-list --count "HEAD..origin/$br" 2>/dev/null || echo 0)
+  (( behind > 0 )) || return 0
+  if (( BACKGROUND )); then
+    echo "Caelestia dots: $behind new commit(s) on $br. Run  caelestia update  yourself (it shows a review screen)."
+    return 0
+  fi
+  printf '\n%s── Caelestia update: %s new commit(s) on the %s branch ──%s\n' "$C_B" "$behind" "$br" "$C_0"
+  yes=$(caelestia update -h 2>&1 | grep -oE -- '--(yes|noconfirm|no-confirm)\b' | head -n1 || true)
+  if [[ -n $yes ]]; then caelestia update "$yes" 2>&1 | tee -a "$LOGDIR/caelestia-update.log" || true
+  else
+    echo "It shows a review screen: check the changes, then choose Update (q aborts)."
+    caelestia update || echo "${C_Y}caelestia update did not finish; run it again yourself later.${C_0}"
+  fi
+  return 0
+}
+
 case $PHASE in 1|both) RUN_ORDER=("${ORDER1[@]}"); PH_LABEL="Phase 1 · " ;; 2) RUN_ORDER=("${ORDER2[@]}"); PH_LABEL="Phase 2 · " ;; esac
 [[ $PHASE == 1 ]] && PH_LABEL="Phase 1 · "
 ensure_qt_backend || true      # decided once, so no build ever asks which Qt multimedia backend to use
 [[ $PHASE == 2 ]] && new_logdir 2 || new_logdir 1
 ensure_build_speed || true
 system_update || true
+caelestia_dots_update || true
 (( BACKGROUND )) || ai_helper_start || true
 (( BACKGROUND )) || start_prefetch || true
 run_steps
