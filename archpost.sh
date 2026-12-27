@@ -226,6 +226,12 @@ strip_ansi() { sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g' | tr '\r' '\n'; }
 ERR_RE='(^|[^[:alpha:]])(error|fatal|failed|failure|cannot|can.t|could not|unable to|permission denied|traceback|exception|no such file|not found|segmentation|timed out|refused)([^[:alpha:]]|$)'
 WARN_RE='(^|[^[:alpha:]])(warning|warn|deprecated|skipping|skipped)([^[:alpha:]]|$)'
 NOISE_RE='is up to date -- reinstalling|(^|[^[:alpha:]])(0|no) (errors?|warnings?)|error_reporting|-- skipping'
+# harmless chatter that only looks like trouble: Wine/Proton prefix setup (mc_config's umu step), winetricks,
+# Wine's Xalia accessibility helper, optional test-only CMake checks (Hype), cargo lint notes (gliff)
+NOISE_RE+='|ProtonFixes|^Proton: |reg: Unable to find the specified registry key|Xalia|SdlSynchronizationContext'
+NOISE_RE+='|End of inner exception stack trace|warn\.ico|possible [0-9]+ extra bytes at end of file'
+NOISE_RE+='|so the tests can.t be built|Failed to find required Qt component "Pdf"|^ *package was not found\.'
+NOISE_RE+='|unused (workspace )?dependenc|generated [0-9]+ warnings?$|cargo::unused_'
 log_hits() {     # log_hits err|warn FILE: the distinct lines that look like errors / warnings
   if [[ $1 == err ]]; then
     strip_ansi < "$2" 2>/dev/null | grep -i -E "$ERR_RE" | grep -v -i -E "$NOISE_RE" | awk '!seen[$0]++' | cut -c1-170
@@ -1050,6 +1056,11 @@ except Exception: sys.exit(0)
 print(((d.get("CertDomains") or [""])[0]).rstrip("."))' 2>/dev/null || true
 }
 tr_net_error()   { tailremote status 2>/dev/null | sed -n 's/^NetworkError:[[:space:]]*//p' | head -n1 || true; }
+TR_AUR_NAMES="tailremote-bin tailremote tailremote-git"   # AUR names, preferred first (Dec 2026: only tailremote-bin left)
+tr_aur_pkg() {   # the first of TR_AUR_NAMES that the AUR has now; empty if none
+  local n; for n in $TR_AUR_NAMES; do yay -Si "$n" &>/dev/null && { echo "$n"; return 0; }; done
+  return 1
+}
 tr_pkg() {   # the installed TailRemote package (tailremote, tailremote-bin, -git, a local .pkg.tar.zst ...); 1 = none
   local p b
   p=$(pacman -Qq 2>/dev/null | grep -E '^tailremote([-_].+)?$' | head -n1 || true)
@@ -1151,10 +1162,82 @@ probe_snapper() {
   else st snapper partial "snapper installed, root config or snap-pac missing"; fi
 }
 
+# The shell is started from the Caelestia dots (hypr/hyprland/execs.lua: "caelestia shell -d"). Newer caelestia-cli
+# builds (caelestia-cli-git, Dec 2026) dropped "shell -d" / "shell -k", so Hyprland comes up without the shell.
+# Fix: update the dots first; if they still use the old commands, call Quickshell directly (same as by hand).
+CAEL_DOTS=$HOME/.local/state/caelestia/dots
+cael_cli_pkg() { inst caelestia-cli-git && echo caelestia-cli-git || { inst caelestia-cli && echo caelestia-cli; }; }
+cael_git() { [[ $(cael_cli_pkg) == caelestia-cli-git ]]; }
+# Git channel (caelestia-cli-git): the matching config is the dots' "unstable" branch, followed through
+# ~/.config/caelestia/cli.json, and the CLI copies real files into ~/.config/hypr (no link). With the CLI following
+# "main", "caelestia update" fails: "Legacy top-level key 'post_install' is not supported; use [hooks]".
+CAEL_CLI_CFG=$HOME/.config/caelestia/cli.json
+cael_branch() { jq -r '.dots.branch // "main"' "$CAEL_CLI_CFG" 2>/dev/null || echo main; }
+cael_hypr_dir() { if cael_git; then echo "$HOME/.config/hypr"; else echo "$CAEL_DOTS/hypr"; fi; }
+cael_old_start() {   # config files that call "caelestia shell -d/-k" while the installed CLI has no -d
+  command -v caelestia >/dev/null || return 0
+  caelestia shell -h 2>&1 | grep -qE '(^|[ ,])-d([ ,]|$)|--daemon' && return 0
+  grep -rlE 'caelestia shell -[dk]\b' "$(cael_hypr_dir)" --include='*.lua' --include='*.conf' 2>/dev/null || true
+}
+cael_fix_start() {
+  local f files; files=$(cael_old_start)
+  [[ -z $files ]] && return 0
+  if ! cael_git && [[ -d $CAEL_DOTS/.git && -z $(git -C "$CAEL_DOTS" status --porcelain --untracked-files=no 2>/dev/null) ]]; then
+    echo "   the Caelestia dots start the shell with an old command: updating the dots"
+    git -C "$CAEL_DOTS" pull --ff-only -q 2>/dev/null || echo "   (dots update failed, patching instead)"
+    files=$(cael_old_start); [[ -z $files ]] && { echo "   fixed by the dots update"; return 0; }
+  fi
+  local start='qs -c caelestia -n -d' stop='qs -c caelestia kill'      # the CLI's own new commands when it has them
+  caelestia shell -h 2>&1 | grep -qw start && { start='caelestia shell start -d'; stop='caelestia shell stop'; }
+  for f in $files; do
+    [[ -e $f.archpost-orig ]] || cp "$f" "$f.archpost-orig"
+    sed -i -E "s/caelestia shell -d\b/$start/g; s/caelestia shell -k\b/$stop/g" "$f"
+    echo "   ${f/#$HOME/\~}: caelestia shell -d/-k -> $start / $stop (original: $(basename "$f").archpost-orig)"
+  done
+}
+cael_git_setup() {   # git channel: CLI follows "unstable", dots on "unstable", ~/.config/hypr as real files
+  local H=$HOME/.config/hypr f dest n=0
+  mkdir -p "${CAEL_CLI_CFG%/*}"
+  if [[ $(cael_branch) != unstable ]]; then
+    if [[ -s $CAEL_CLI_CFG ]]; then
+      local bak; bak="$CAEL_CLI_CFG.bak.$(date +%s)"; cp "$CAEL_CLI_CFG" "$bak"
+      jq '.dots.branch = "unstable"' "$bak" > "$CAEL_CLI_CFG"
+    else echo '{ "dots": { "branch": "unstable" } }' > "$CAEL_CLI_CFG"; fi
+    echo "   caelestia-cli-git: the CLI now follows the dots' unstable branch ($CAEL_CLI_CFG)"
+  fi
+  if [[ -d $CAEL_DOTS/.git && $(git -C "$CAEL_DOTS" branch --show-current) != unstable ]]; then
+    if [[ -n $(git -C "$CAEL_DOTS" status --porcelain --untracked-files=no) ]]; then
+      git -C "$CAEL_DOTS" stash push -q -m "archpost: before switching to unstable" && echo "   local changes in the dots stashed (git -C $CAEL_DOTS stash list)"
+    fi
+    git -C "$CAEL_DOTS" fetch -q origin unstable && git -C "$CAEL_DOTS" switch -q unstable && echo "   dots switched to the unstable branch"
+  fi
+  # the old setup linked ~/.config/hypr to the dots; the new CLI copies files there. Copy the tracked files that are
+  # missing (it overwrites nothing): the first "caelestia update" after the migration copied none (Dec 2026)
+  [[ -L $H ]] && { rm "$H"; echo "   ~/.config/hypr was a link to the dots: now real files"; }
+  while IFS= read -r f; do
+    dest=$HOME/.config/$f
+    [[ -e $dest ]] && continue
+    mkdir -p "${dest%/*}"; cp "$CAEL_DOTS/$f" "$dest"; n=$((n + 1))
+  done < <(git -C "$CAEL_DOTS" ls-files hypr)
+  (( n )) && echo "   copied $n missing Hyprland config files from the dots"
+  [[ -f $H/hyprland.lua ]] || { echo "~/.config/hypr/hyprland.lua is missing after the copy: not reloading Hyprland."; exit 1; }
+  [[ -n ${WAYLAND_DISPLAY:-} ]] && hyprctl reload >/dev/null 2>&1 || true
+  echo "   Run  caelestia update  once yourself: it migrates its state and shows a review screen (choose Update)."
+}
 probe_caelestia() {
   local H=$HOME/.config/hypr T=$HOME/.local/state/caelestia/dots/hypr
-  inst caelestia-cli || { st caelestia missing "caelestia-cli is not installed"; return; }
-  if [[ -L $H && $(readlink -f "$H") == "$(readlink -f "$T")" ]]; then st caelestia ok "installed, ~/.config/hypr links to the Caelestia dots"
+  [[ -n $(cael_cli_pkg) ]] || { st caelestia missing "caelestia-cli is not installed"; return; }
+  if cael_git; then
+    if [[ $(cael_branch) != unstable ]]; then st caelestia partial "caelestia-cli-git follows the dots' main branch: caelestia update fails (set the unstable branch)"
+    elif [[ -L $H ]]; then st caelestia partial "~/.config/hypr is still a link to the dots: the git CLI copies real files there"
+    elif [[ ! -f $H/hyprland.lua ]]; then st caelestia partial "~/.config/hypr/hyprland.lua is missing: Hyprland would start without its config"
+    elif [[ -n $(cael_old_start) ]]; then st caelestia partial "the shell does not start at login: old 'caelestia shell -d' in ~/.config/hypr"
+    else st caelestia ok "git channel: caelestia-cli-git with the unstable dots, ~/.config/hypr managed by caelestia update"; fi
+    return
+  fi
+  if [[ -L $H && $(readlink -f "$H") == "$(readlink -f "$T")" && -n $(cael_old_start) ]]; then
+    st caelestia partial "the shell does not start at login: the dots call 'caelestia shell -d', which this CLI no longer has"
+  elif [[ -L $H && $(readlink -f "$H") == "$(readlink -f "$T")" ]]; then st caelestia ok "installed, ~/.config/hypr links to the Caelestia dots"
   elif [[ -e $H || -L $H ]]; then
     st caelestia conflict "~/.config/hypr is not the Caelestia link (your own config?)"
     PCONF[caelestia]=$'replace|Back it up (~/.config/hypr.bak.<time>) and link the Caelestia config\nkeep|Keep it, skip this step'
@@ -2079,8 +2162,15 @@ step_essentials() {
 step_tailremote() {
   # TailRemote (LewisOrton/tailremote): remote desktop in any browser (phone included) over Tailscale. Runs right after
   # the tailscale step: see the helpers above probe_tailremote for what "tailscale serve" needs.
-  local pkg; pkg=$(tr_pkg || true)
-  if [[ -z $pkg ]]; then yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" tailremote
+  local pkg aur; pkg=$(tr_pkg || true)
+  if [[ -z $pkg ]]; then
+    aur=$(tr_aur_pkg) || { echo "No TailRemote package found in the AUR (tried: $TR_AUR_NAMES)."; exit 1; }
+    yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" "$aur"
+  elif [[ $pkg != "(no package"* ]] && ! yay -Si "$pkg" &>/dev/null && aur=$(tr_aur_pkg); then
+    # the installed package left the AUR (tailremote was renamed tailremote-bin): it would never update again
+    echo "$pkg is no longer in the AUR: replacing it with $aur (settings and the service stay)."
+    sudo pacman -Rdd --noconfirm "$pkg"
+    yay -S "${YAY_OPTS[@]}" "$aur"
   elif [[ ${ACTION[tailremote]:-install} == update && $pkg != "(no package"* ]]; then yay -S "${YAY_OPTS[@]}" "$pkg"
   else echo "TailRemote is installed ($pkg)."; fi
   tr_installed || { echo "tailremote was not installed."; exit 1; }
@@ -2310,7 +2400,8 @@ PYEOF
 
 step_caelestia() {
   [[ -n ${WAYLAND_DISPLAY:-} ]] || { echo "Run this from a terminal inside the Hyprland session."; exit 1; }
-  yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" caelestia-cli
+  # keep caelestia-cli-git when it is installed (installing the stable one would replace it)
+  [[ -n $(cael_cli_pkg) ]] || yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" caelestia-cli
   if [[ $WRITE_HYPR == 1 ]]; then
     local f=$HOME/.config/caelestia/hypr-user.lua
     mkdir -p "${f%/*}"
@@ -2389,11 +2480,16 @@ EOF
 
   local H=$HOME/.config/hypr T=$HOME/.local/state/caelestia/dots/hypr
   [[ -d $T ]] || { echo "Missing $T (did caelestia install finish?)"; exit 1; }
-  if [[ ( -e $H || -L $H ) && $(readlink -f "$H") != "$(readlink -f "$T")" ]]; then
-    mv "$H" "$H.bak.$(date +%s)"
+  if cael_git; then
+    cael_git_setup
+  else
+    if [[ ( -e $H || -L $H ) && $(readlink -f "$H") != "$(readlink -f "$T")" ]]; then
+      mv "$H" "$H.bak.$(date +%s)"
+    fi
+    [[ -L $H ]] || ln -s "$T" "$H"
+    echo "~/.config/hypr -> $T"
   fi
-  [[ -L $H ]] || ln -s "$T" "$H"
-  echo "~/.config/hypr -> $T"
+  cael_fix_start
 }
 
 step_containers() {
@@ -2689,7 +2785,7 @@ step_themes100() {
   ( cd "$THEMES_DIR" && ./install.sh --all ) || echo "   (install.sh exit status ignored: checking the result)"
   local n; n=$(find "$HOME/.config/omarchy/themes" -maxdepth 2 -name .100-themes 2>/dev/null | wc -l)
   (( n >= 100 )) || { echo "Only $n themes were installed."; exit 1; }
-  echo "$n themes installed in ~/.config/omarchy/themes"
+  echo "$n theme folders installed in ~/.config/omarchy/themes (100 themes, 5 variants each)"
 }
 
 step_tailscale() {
