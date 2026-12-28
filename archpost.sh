@@ -704,6 +704,7 @@ bluetooth|Bluetooth: service, blueman tray applet (autostart), Caelestia shell r
 mcconfig|mc_config: Midnight Commander for games and ROMs|on
 flightdeck|FlightDeck: Hyprland / Caelestia configuration manager (AUR)|on
 gliff|gliff: Hyprland remote desktop over SSH (built from source)|on
+refind|rEFInd: boot options for the Arch kernel (only when rEFInd is installed)|on
 dory|Dory 2.0: small local AI model Ollama cannot run yet (llama.cpp build, ~5 GB, optional)|off
 qwen4u|Uncensored Qwen 4 (Qwen4-35B-A3B Unbound): llama.cpp, 32 GB download, 8 GB+ GPU, optional|off
 mousepad|Mousepad text editor, default for text files|on
@@ -946,7 +947,7 @@ pick() {  # pick "Title" "data" ARRAYNAME [BACK_LABEL]: 1 = Back (selection unch
 # tailscale + tailremote last in phase 1: the login needs you (and Firefox), and TailRemote needs the login.
 # They never block: if you do not log in right away, phase 1 goes on and the login waits for you at the end.
 # bluetooth before keybinds: both append to hypr-user.lua and the keybind-menu loader line must stay the last one
-ORDER1=(gpu services snapper caelestia plugins bluetooth keybinds essentials tailscale tailremote pcaliases)
+ORDER1=(gpu services snapper refind caelestia plugins bluetooth keybinds essentials tailscale tailremote pcaliases)
 # deferred first: the packages archinstall left for after the first login (Docker before containers, playwright, ...)
 ORDER2=(deferred mousepad trex signed lsw waydroid mpv flightdeck gliff mcconfig hype playwright themes100 containers carbonyl ollamapkg ollamagpu ollama llm opencode dory qwen4u menus)
 ORDER=("${ORDER1[@]}" "${ORDER2[@]}")
@@ -960,7 +961,7 @@ declare -A TITLE=(
   [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
   [llm]="web_chat_ollama scripts -> ~/llm"
   [keybinds]="keybind-menu (Hyprland shortcut menu)"  [pcaliases]="Screen lock commands (pclock ...)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"  [mousepad]="Mousepad (text editor)"  [signed]="Signed (PDF editor)"  [hype]="Hype (presentations)"  [themes100]="100 Omarchy themes"  [trex]="TRex (OCR and QR)"  [lsw]="LSW (Windows in a VM)"  [waydroid]="Waydroid (Android apps)"  [mpv]="mpv + HDR monitors"
-  [opencode]="opencode AI CLI"  [dory]="Dory 2.0 (local model, llama.cpp)"  [qwen4u]="Uncensored Qwen 4 (llama.cpp)"                   [plugins]="Caelestia shell plugins")
+  [opencode]="opencode AI CLI"  [refind]="rEFInd options for Arch (refind_linux.conf)"  [dory]="Dory 2.0 (local model, llama.cpp)"  [qwen4u]="Uncensored Qwen 4 (llama.cpp)"                   [plugins]="Caelestia shell plugins")
 
 SEL_ORDER=("${ORDER[@]}")                                  # steps that get a decision now
 [[ $PHASE == 2 ]] && SEL_ORDER=("${ORDER2[@]}")            # phase 2 on its own decides about its own steps only
@@ -1733,6 +1734,21 @@ probe_qwen4u() {
   elif ! grep -q -- '--mcp-servers-config' "$QWENU_UNIT" && llama-server --help 2>/dev/null | grep -q -- '--mcp-servers-config'; then
     st qwen4u partial "installed, web search not set up yet (run the step again)"
   else st qwen4u ok "$(<"$QWENU_DIR/.archpost-verified") verified, service qwen4u (port $QWENU_PORT)$(grep -q -- '--mcp-servers-config' "$QWENU_UNIT" && echo ", web search")"; fi
+}
+# ── rEFInd: options for starting Arch's kernel directly. rEFInd (installed here or by another OS) finds
+# /boot/vmlinuz-linux on the btrfs root and offers it, but without root=UUID / rootflags=subvol=@ the kernel hangs.
+# /boot/refind_linux.conf gives it GRUB's exact options and initrd files (from /boot/grub/grub.cfg).
+refind_present() { efibootmgr 2>/dev/null | grep -qi refind; }
+grub_cfg_opts() {   # grub_cfg_opts kernel|initrd: the first Arch entry's options from grub.cfg, in rEFInd form
+  sudo cat /boot/grub/grub.cfg 2>/dev/null | awk -v w="$1" '
+    w == "kernel" && $1 == "linux"  { for (i = 3; i <= NF; i++) printf "%s%s", (i > 3 ? " " : ""), $i; print ""; exit }
+    w == "initrd" && $1 == "initrd" { for (i = 2; i <= NF; i++) { p = $i; sub(/^\//, "", p); gsub(/\//, "\\", p)
+                                        printf "%sinitrd=%s", (i > 2 ? " " : ""), p }; print ""; exit }'
+}
+probe_refind() {
+  if ! refind_present; then st refind ok "no rEFInd on this PC (not needed)"
+  elif [[ -s /boot/refind_linux.conf ]]; then st refind ok "rEFInd found, /boot/refind_linux.conf present"
+  else st refind missing "rEFInd found but no /boot/refind_linux.conf: starting Arch's kernel from rEFInd hangs"; fi
 }
 probe_opencode() {
   if command -v opencode >/dev/null || [[ -x $HOME/.opencode/bin/opencode ]]; then st opencode ok "installed"; else st opencode missing "not installed"; fi
@@ -3142,6 +3158,17 @@ step_opencode() {
     curl -fsSL https://opencode.ai/v2/install | bash || yay -S --needed "${YAY_OPTS[@]}" opencode
   fi
   command -v fish >/dev/null && fish -c "fish_add_path $HOME/.opencode/bin" || true
+}
+
+step_refind() {
+  refind_present || { echo "No rEFInd boot entry on this PC: nothing to do."; exit 0; }
+  local o i; o=$(grub_cfg_opts kernel); i=$(grub_cfg_opts initrd)
+  [[ $o == *root=* ]] || { echo "No kernel options found in /boot/grub/grub.cfg (run: sudo grub-mkconfig -o /boot/grub/grub.cfg)."; exit 1; }
+  [[ -f /boot/refind_linux.conf ]] && sudo cp /boot/refind_linux.conf "/boot/refind_linux.conf.bak.$(date +%s)"
+  printf '"Arch Linux"            "%s %s"\n"Arch Linux (fallback)" "%s %s"\n' "$o" "$i" "$o" "${i/initramfs-linux.img/initramfs-linux-fallback.img}" \
+    | sudo tee /boot/refind_linux.conf >/dev/null
+  echo "/boot/refind_linux.conf written: $o $i"
+  echo "rEFInd's entry for Arch's kernel now boots like GRUB does."
 }
 
 # ── on-demand local models (llama.cpp user services: dory, qwen4u). Each one gets "NAME" / "NAME stop" launcher

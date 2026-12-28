@@ -255,7 +255,8 @@ ollama|Ollama server|on'
 
 OPT_LIST='multilib|Enable [multilib] repo|on
 yay|Install yay (needed for AUR packages)|on
-removable|GRUB --removable (safe for VM/OVMF; turn off on real multi-boot PCs)|on
+removable|Also install GRUB as the fallback loader EFI/BOOT/BOOTX64.EFI (for VMs and firmware that forgets boot entries)|on
+refind|rEFInd boot menu next to GRUB (on the same EFI partition, no extra partition)|on
 osprober|Detect other OSes (Windows etc.) in the GRUB menu|on
 sleepmask|Mask sleep/suspend/hibernate targets|on
 fishshell|Use fish as default shell (if fish selected)|on
@@ -1130,11 +1131,39 @@ st_config() {
   chmod 440 /mnt/etc/sudoers.d/99-installer-tmp
 }
 
+# Boot options exactly as GRUB passes them (root=UUID, rootflags=subvol=@, rw, ...), from the generated grub.cfg:
+# rEFInd's own detection would take them from the live ISO's /proc/cmdline, and without root/subvol the kernel hangs
+grub_kernel_opts() {
+  awk '$1 == "linux" { for (i = 3; i <= NF; i++) printf "%s%s", (i > 3 ? " " : ""), $i; print ""; exit }' /mnt/boot/grub/grub.cfg
+}
+grub_initrd_opts() {   # GRUB's initrd line as rEFInd options: /@/boot/intel-ucode.img -> initrd=@\boot\intel-ucode.img
+  awk '$1 == "initrd" { for (i = 2; i <= NF; i++) { p = $i; sub(/^\//, "", p); gsub(/\//, "\\", p); printf "%sinitrd=%s", (i > 2 ? " " : ""), p }; print ""; exit }' /mnt/boot/grub/grub.cfg
+}
+write_refind_linux_conf() {
+  # explicit initrd= lines (microcode first, as GRUB loads them): with any initrd= given, rEFInd adds none itself
+  local o i; o=$(grub_kernel_opts); i=$(grub_initrd_opts)
+  [[ $o == *root=* ]] || { echo "warning: no kernel options found in grub.cfg: /boot/refind_linux.conf not written"; return 0; }
+  printf '"Arch Linux"            "%s %s"\n"Arch Linux (fallback)" "%s %s"\n' "$o" "$i" "$o" "${i/initramfs-linux.img/initramfs-linux-fallback.img}" > /mnt/boot/refind_linux.conf
+  echo "/boot/refind_linux.conf: $o $i"
+}
+st_refind() {   # rEFInd on the same EFI partition as GRUB (EFI/refind), first in the boot order; GRUB stays in its menu
+  if efibootmgr 2>/dev/null | grep -qi refind; then
+    echo "rEFInd is already installed on this PC (firmware entry found): not installed again; it finds Arch through"
+    echo "/boot/refind_linux.conf (written below) or the GRUB entry EFI/Arch/grubx64.efi."
+    return 0
+  fi
+  $CH pacman -S --needed --noconfirm refind
+  $CH refind-install --yes || $CH refind-install
+  # the kernel lives on btrfs (/@/boot): rEFInd needs the btrfs driver to find it (refind-install usually adds it)
+  local drv=/mnt/boot/efi/EFI/refind/drivers_x64
+  mkdir -p "$drv"; [[ -f $drv/btrfs_x64.efi ]] || cp /mnt/usr/share/refind/drivers_x64/btrfs_x64.efi "$drv/"
+}
+
 st_boot() {
-  local rem=""
   mount_target
-  [[ ${OSEL[removable]} == on ]] && rem="--removable"
-  $CH grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=Arch $rem
+  # a named entry (EFI/Arch, shown as "Arch" by the firmware and rEFInd), plus the removable fallback if chosen
+  $CH grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=Arch
+  [[ ${OSEL[removable]} == on ]] && $CH grub-install --target=x86_64-efi --efi-directory=/boot/efi --removable --no-nvram
   if [[ ${OSEL[osprober]} == on ]]; then
     if grep -q '^#\?GRUB_DISABLE_OS_PROBER' /mnt/etc/default/grub; then
       sed -i 's/^#\?GRUB_DISABLE_OS_PROBER=.*/GRUB_DISABLE_OS_PROBER=false/' /mnt/etc/default/grub
@@ -1143,6 +1172,9 @@ st_boot() {
     fi
   fi
   $CH grub-mkconfig -o /boot/grub/grub.cfg
+  if [[ ${OSEL[refind]} == on ]]; then st_refind; fi
+  # always: lets any rEFInd (this one or one installed by another OS) start Arch's kernel directly
+  write_refind_linux_conf
 }
 
 st_aur() {
