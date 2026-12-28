@@ -683,6 +683,20 @@ MODELS=auto
 
 # unattended yay: no diff/clean/edit prompts, build deps removed automatically
 YAY_OPTS=(--noconfirm --answerclean None --answerdiff None --answeredit None --answerupgrade None --removemake)
+# Packages that depend on caelestia-shell / caelestia-cli by name (and caelestia's own installs) make yay ask which
+# provider to use, and with --noconfirm it silently takes the first one: the stable package, which would replace
+# caelestia-shell-plugins-git / caelestia-cli-git. So every "yay -S --needed" here also names the installed
+# providers: yay then resolves those dependencies to them, and --needed skips them (nothing is rebuilt).
+cael_providers() { pacman -Qq 2>/dev/null | grep -E '^caelestia-(shell|cli)(-git|-plugins-git)?$' || true; }
+yay() {
+  if [[ ${1:-} == -S && " $* " == *" --needed "* ]]; then
+    local -a prov; mapfile -t prov < <(cael_providers)
+    command yay "$@" "${prov[@]}"
+  else
+    command yay "$@"
+  fi
+}
+export -f yay cael_providers
 
 STEP_LIST='gpu|Graphics drivers (NVIDIA / Radeon / Intel / auto)|on
 essentials|Essentials: Firefox, LibreOffice, NewsFlash, notifications|on
