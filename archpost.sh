@@ -232,6 +232,10 @@ NOISE_RE+='|ProtonFixes|^Proton: |reg: Unable to find the specified registry key
 NOISE_RE+='|End of inner exception stack trace|warn\.ico|possible [0-9]+ extra bytes at end of file'
 NOISE_RE+='|so the tests can.t be built|Failed to find required Qt component "Pdf"|^ *package was not found\.'
 NOISE_RE+='|unused (workspace )?dependenc|generated [0-9]+ warnings?$|cargo::unused_'
+# more of the same: Wine pipe chatter and .NET exceptions inside Wine setup, makepkg's routine notes, CMake notes of
+# builds that finished (the step result says whether it worked)
+NOISE_RE+='|wine client error:[0-9a-f]+: write: Bad file descriptor|Unhandled exception: 0xe0434352'
+NOISE_RE+='|Skipping verification of source file PGP signatures|Using existing \$srcdir/ tree|^CMake Warning at '
 log_hits() {     # log_hits err|warn FILE: the distinct lines that look like errors / warnings
   if [[ $1 == err ]]; then
     strip_ansi < "$2" 2>/dev/null | grep -i -E "$ERR_RE" | grep -v -i -E "$NOISE_RE" | awk '!seen[$0]++' | cut -c1-170
