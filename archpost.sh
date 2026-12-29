@@ -234,6 +234,7 @@ NOISE_RE+='|so the tests can.t be built|Failed to find required Qt component "Pd
 NOISE_RE+='|unused (workspace )?dependenc|generated [0-9]+ warnings?$|cargo::unused_'
 # more of the same: Wine pipe chatter and .NET exceptions inside Wine setup, makepkg's routine notes, CMake notes of
 # builds that finished (the step result says whether it worked)
+NOISE_RE+="|do not run 'tailremote up' while the service runs"
 NOISE_RE+='|wine client error:[0-9a-f]+: write: Bad file descriptor|Unhandled exception: 0xe0434352'
 NOISE_RE+='|Skipping verification of source file PGP signatures|Using existing \$srcdir/ tree|^CMake Warning at '
 log_hits() {     # log_hits err|warn FILE: the distinct lines that look like errors / warnings
@@ -1877,7 +1878,8 @@ existing_flow() {
   for id in "${SEL_ORDER[@]}"; do
     s=${PST[$id]}
     if [[ ${STEP[$id]} != on ]]; then
-      [[ $s == ok ]] && KEPT+=("KEEP  $id (already there: ${PINFO[$id]})")
+      if [[ $s == ok && ${PINFO[$id]} =~ not\ (suitable|needed) ]]; then KEPT+=("N/A   $id (${PINFO[$id]})")
+      elif [[ $s == ok ]]; then KEPT+=("KEEP  $id (already there: ${PINFO[$id]})"); fi
       [[ $s == conflict && $YES == 1 && ${NOWANT[$id]:-0} != 1 ]] && KEPT+=("KEEP  $id (conflict skipped, run without --yes to decide: ${PINFO[$id]})")
       continue
     fi
@@ -3616,7 +3618,14 @@ run_steps() {
 print_summary() {
   echo; echo "════════ ${PH_LABEL}Summary ════════"
   printf '%s\n' "${RESULT[@]}"
-  if (( ! BACKGROUND )) && [[ ${PH_LABEL} != "Phase 2 · " ]]; then ((${#KEPT[@]})) && printf '%s\n' "${KEPT[@]}"; fi
+  # the kept steps of this phase only (phase 1 used to list phase 2's too, and phase 2 then showed none)
+  if (( ! BACKGROUND )); then
+    local k kid
+    for k in "${KEPT[@]}"; do
+      read -r _ kid _ <<<"$k"
+      [[ " ${RUN_ORDER[*]} " == *" $kid "* ]] && printf '%s\n' "$k"
+    done
+  fi
   echo
   echo "Skipped, failed and pending steps are retried by running this script again."
   [[ -d /usr/lib/modules/$(uname -r) ]] || echo "The kernel was updated during this run: reboot soon (modules of the running kernel are gone)."
