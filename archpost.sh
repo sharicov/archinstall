@@ -1080,6 +1080,19 @@ tr_aur_pkg() {   # the first of TR_AUR_NAMES that the AUR has now; empty if none
   local n; for n in $TR_AUR_NAMES; do yay -Si "$n" &>/dev/null && { echo "$n"; return 0; }; done
   return 1
 }
+tr_update_info() {   # "OLD -> NEW" when the AUR has a newer TailRemote (or the package left the AUR); empty if current
+  local pkg cur new aur
+  pkg=$(tr_pkg) || return 0
+  [[ $pkg == "(no package"* || $pkg == *-git ]] && return 0          # a -git build has no meaningful AUR version
+  cur=$(pacman -Q "$pkg" 2>/dev/null | awk '{print $2}')
+  new=$(yay -Si "$pkg" 2>/dev/null | sed -n 's/^Version *: *//p' | head -n1)
+  if [[ -z $new ]] && aur=$(tr_aur_pkg); then
+    new=$(yay -Si "$aur" 2>/dev/null | sed -n 's/^Version *: *//p' | head -n1)
+    echo "$pkg $cur -> $aur $new ($pkg left the AUR)"; return 0
+  fi
+  [[ -n $cur && -n $new && $(vercmp "$new" "$cur") -gt 0 ]] && echo "$pkg $cur -> $new"
+  return 0
+}
 tr_pkg() {   # the installed TailRemote package (tailremote, tailremote-bin, -git, a local .pkg.tar.zst ...); 1 = none
   local p b
   p=$(pacman -Qq 2>/dev/null | grep -E '^tailremote([-_].+)?$' | head -n1 || true)
@@ -1141,6 +1154,8 @@ ts_reminder() {   # loud reminder at the end of a phase while Tailscale is insta
 
 probe_tailremote() {
   tr_installed || { st tailremote missing "not installed"; return; }
+  local upd; upd=$(tr_update_info)
+  [[ -n $upd ]] && { st tailremote partial "update available: $upd"; return; }
   if ! systemctl --user show-environment &>/dev/null; then st tailremote ok "installed (no user session to check $TR_UNIT)"; return; fi
   if ! { systemctl --user is-enabled --quiet $TR_UNIT && systemctl --user is-active --quiet $TR_UNIT; }; then
     st tailremote partial "installed, $TR_UNIT is not enabled or not running"; return
@@ -2205,7 +2220,9 @@ step_tailremote() {
     echo "$pkg is no longer in the AUR: replacing it with $aur (settings and the service stay)."
     sudo pacman -Rdd --noconfirm "$pkg"
     yay -S "${YAY_OPTS[@]}" "$aur"
-  elif [[ ${ACTION[tailremote]:-install} == update && $pkg != "(no package"* ]]; then yay -S "${YAY_OPTS[@]}" "$pkg"
+  elif [[ $pkg != "(no package"* ]] && { [[ ${ACTION[tailremote]:-install} == update ]] || [[ -n $(tr_update_info) ]]; }; then
+    echo "Updating $pkg ($(tr_update_info))"; yay -S "${YAY_OPTS[@]}" "$pkg"
+    systemctl --user try-restart "$TR_UNIT" 2>/dev/null || true
   else echo "TailRemote is installed ($pkg)."; fi
   tr_installed || { echo "tailremote was not installed."; exit 1; }
   # the host service: a systemd USER unit, so it needs your session (systemctl --user)
