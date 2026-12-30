@@ -1203,11 +1203,31 @@ probe_snapper() {
 CAEL_DOTS=$HOME/.local/state/caelestia/dots
 cael_cli_pkg() { inst caelestia-cli-git && echo caelestia-cli-git || { inst caelestia-cli && echo caelestia-cli; }; }
 cael_git() { [[ $(cael_cli_pkg) == caelestia-cli-git ]]; }
-# Git channel (caelestia-cli-git): the matching config is the dots' "unstable" branch, followed through
+# Git channel (caelestia-cli-git): the matching config is the dots' newest branch (see cael_target_branch), followed through
 # ~/.config/caelestia/cli.json, and the CLI copies real files into ~/.config/hypr (no link). With the CLI following
 # "main", "caelestia update" fails: "Legacy top-level key 'post_install' is not supported; use [hooks]".
 CAEL_CLI_CFG=$HOME/.config/caelestia/cli.json
-cael_branch() { jq -r '.dots.branch // "main"' "$CAEL_CLI_CFG" 2>/dev/null || echo main; }
+# The branch the CLI follows: the git CLI keeps it in ~/.config/caelestia/dots.json (written by "caelestia update
+# --branch NAME" or its migration); older setups only had cli.json's dots.branch. dots.json wins.
+CAEL_DOTS_CFG=$HOME/.config/caelestia/dots.json
+cael_branch() {
+  local b=""
+  [[ -s $CAEL_DOTS_CFG ]] && b=$(jq -r 'first(.. | objects | select(has("branch")) | .branch) // empty' "$CAEL_DOTS_CFG" 2>/dev/null)
+  [[ -z $b ]] && b=$(jq -r '.dots.branch // empty' "$CAEL_CLI_CFG" 2>/dev/null)
+  echo "${b:-main}"
+}
+cael_has_branch_opt() { caelestia update -h 2>&1 | grep -q -- '--branch'; }
+# The git CLI's config lived on the dots' "unstable" branch until it was merged into "main" (Dec 30, 2026) and
+# deleted: use "unstable" only while GitHub still has it. A cli.json naming a branch that is gone breaks
+# "caelestia update" ("couldn't find remote ref unstable").
+CAEL_TARGET=""
+cael_target_branch() {
+  if [[ -z $CAEL_TARGET ]]; then
+    if git -C "$CAEL_DOTS" ls-remote --exit-code --heads origin unstable >/dev/null 2>&1; then CAEL_TARGET=unstable
+    else CAEL_TARGET=main; fi
+  fi
+  echo "$CAEL_TARGET"
+}
 cael_hypr_dir() { if cael_git; then echo "$HOME/.config/hypr"; else echo "$CAEL_DOTS/hypr"; fi; }
 cael_old_start() {   # config files that call "caelestia shell -d/-k" while the installed CLI has no -d
   command -v caelestia >/dev/null || return 0
@@ -1230,21 +1250,23 @@ cael_fix_start() {
     echo "   ${f/#$HOME/\~}: caelestia shell -d/-k -> $start / $stop (original: $(basename "$f").archpost-orig)"
   done
 }
-cael_git_setup() {   # git channel: CLI follows "unstable", dots on "unstable", ~/.config/hypr as real files
+cael_git_setup() {   # git channel: CLI and dots on the target branch, ~/.config/hypr as real files
   local H=$HOME/.config/hypr f dest n=0
   mkdir -p "${CAEL_CLI_CFG%/*}"
-  if [[ $(cael_branch) != unstable ]]; then
+  local tb; tb=$(cael_target_branch)
+  if [[ $(cael_branch) != "$tb" ]]; then
     if [[ -s $CAEL_CLI_CFG ]]; then
       local bak; bak="$CAEL_CLI_CFG.bak.$(date +%s)"; cp "$CAEL_CLI_CFG" "$bak"
-      jq '.dots.branch = "unstable"' "$bak" > "$CAEL_CLI_CFG"
-    else echo '{ "dots": { "branch": "unstable" } }' > "$CAEL_CLI_CFG"; fi
-    echo "   caelestia-cli-git: the CLI now follows the dots' unstable branch ($CAEL_CLI_CFG)"
+      jq --arg b "$tb" '.dots.branch = $b' "$bak" > "$CAEL_CLI_CFG"
+    else printf '{ "dots": { "branch": "%s" } }\n' "$tb" > "$CAEL_CLI_CFG"; fi
+    echo "   caelestia-cli-git: the CLI now follows the dots' $tb branch ($CAEL_CLI_CFG)"
   fi
-  if [[ -d $CAEL_DOTS/.git && $(git -C "$CAEL_DOTS" branch --show-current) != unstable ]]; then
+  if [[ -d $CAEL_DOTS/.git && $(git -C "$CAEL_DOTS" branch --show-current) != "$tb" ]]; then
     if [[ -n $(git -C "$CAEL_DOTS" status --porcelain --untracked-files=no) ]]; then
-      git -C "$CAEL_DOTS" stash push -q -m "archpost: before switching to unstable" && echo "   local changes in the dots stashed (git -C $CAEL_DOTS stash list)"
+      git -C "$CAEL_DOTS" stash push -q -m "archpost: before switching to $tb" && echo "   local changes in the dots stashed (git -C $CAEL_DOTS stash list)"
     fi
-    git -C "$CAEL_DOTS" fetch -q origin unstable && git -C "$CAEL_DOTS" switch -q unstable && echo "   dots switched to the unstable branch"
+    git -C "$CAEL_DOTS" fetch -q origin "$tb" && git -C "$CAEL_DOTS" switch -q "$tb" && git -C "$CAEL_DOTS" merge -q --ff-only "origin/$tb" 2>/dev/null
+    echo "   dots on the $tb branch"
   fi
   # the old setup linked ~/.config/hypr to the dots; the new CLI copies files there. Copy the tracked files that are
   # missing (it overwrites nothing): the first "caelestia update" after the migration copied none (Dec 2026)
@@ -1257,17 +1279,22 @@ cael_git_setup() {   # git channel: CLI follows "unstable", dots on "unstable", 
   (( n )) && echo "   copied $n missing Hyprland config files from the dots"
   [[ -f $H/hyprland.lua ]] || { echo "~/.config/hypr/hyprland.lua is missing after the copy: not reloading Hyprland."; exit 1; }
   [[ -n ${WAYLAND_DISPLAY:-} ]] && hyprctl reload >/dev/null 2>&1 || true
-  echo "   Run  caelestia update  once yourself: it migrates its state and shows a review screen (choose Update)."
+  if [[ $(cael_branch) != "$tb" ]] && cael_has_branch_opt; then
+    echo "   Run  caelestia update --branch $tb  once yourself: the CLI moves to that branch and records it in"
+    echo "   ~/.config/caelestia/dots.json, then shows a review screen (choose Update)."
+  else
+    echo "   Run  caelestia update  once yourself: it migrates its state and shows a review screen (choose Update)."
+  fi
 }
 probe_caelestia() {
   local H=$HOME/.config/hypr T=$HOME/.local/state/caelestia/dots/hypr
   [[ -n $(cael_cli_pkg) ]] || { st caelestia missing "caelestia-cli is not installed"; return; }
   if cael_git; then
-    if [[ $(cael_branch) != unstable ]]; then st caelestia partial "caelestia-cli-git follows the dots' main branch: caelestia update fails (set the unstable branch)"
+    if [[ $(cael_branch) != "$(cael_target_branch)" ]]; then st caelestia partial "caelestia update follows the dots branch '$(cael_branch)', the git CLI needs '$(cael_target_branch)'"
     elif [[ -L $H ]]; then st caelestia partial "~/.config/hypr is still a link to the dots: the git CLI copies real files there"
     elif [[ ! -f $H/hyprland.lua ]]; then st caelestia partial "~/.config/hypr/hyprland.lua is missing: Hyprland would start without its config"
     elif [[ -n $(cael_old_start) ]]; then st caelestia partial "the shell does not start at login: old 'caelestia shell -d' in ~/.config/hypr"
-    else st caelestia ok "git channel: caelestia-cli-git with the unstable dots, ~/.config/hypr managed by caelestia update"; fi
+    else st caelestia ok "git channel: caelestia-cli-git with the $(cael_target_branch) dots, ~/.config/hypr managed by caelestia update"; fi
     return
   fi
   if [[ -L $H && $(readlink -f "$H") == "$(readlink -f "$T")" && -n $(cael_old_start) ]]; then
@@ -3851,19 +3878,29 @@ caelestia_dots_update() {
   caelestia update -h >/dev/null 2>&1 || return 0
   local br behind yes=""
   br=$(cael_branch)
+  local move=()
+  if ! git -C "$CAEL_DOTS" ls-remote --exit-code --heads origin "$br" >/dev/null 2>&1; then
+    if cael_has_branch_opt; then
+      echo "caelestia update followed the dots branch '$br', which no longer exists on GitHub: moving to '$(cael_target_branch)'."
+      br=$(cael_target_branch); move=(--branch "$br")
+    else
+      echo "${C_Y}caelestia update follows the dots branch '$br', which no longer exists on GitHub: run the caelestia step.${C_0}"
+      return 0
+    fi
+  fi
   git -C "$CAEL_DOTS" fetch -q origin "$br" 2>/dev/null || return 0
   behind=$(git -C "$CAEL_DOTS" rev-list --count "HEAD..origin/$br" 2>/dev/null || echo 0)
-  (( behind > 0 )) || return 0
+  (( behind > 0 || ${#move[@]} )) || return 0
   if (( BACKGROUND )); then
     echo "Caelestia dots: $behind new commit(s) on $br. Run  caelestia update  yourself (it shows a review screen)."
     return 0
   fi
   printf '\n%s── Caelestia update: %s new commit(s) on the %s branch ──%s\n' "$C_B" "$behind" "$br" "$C_0"
   yes=$(caelestia update -h 2>&1 | grep -oE -- '--(yes|noconfirm|no-confirm)\b' | head -n1 || true)
-  if [[ -n $yes ]]; then caelestia update "$yes" 2>&1 | tee -a "$LOGDIR/caelestia-update.log" || true
+  if [[ -n $yes ]]; then caelestia update "${move[@]}" "$yes" 2>&1 | tee -a "$LOGDIR/caelestia-update.log" || true
   else
     echo "It shows a review screen: check the changes, then choose Update (q aborts)."
-    caelestia update || echo "${C_Y}caelestia update did not finish; run it again yourself later.${C_0}"
+    caelestia update "${move[@]}" || echo "${C_Y}caelestia update did not finish; run it again yourself later.${C_0}"
   fi
   return 0
 }
