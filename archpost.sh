@@ -236,6 +236,7 @@ NOISE_RE+='|unused (workspace )?dependenc|generated [0-9]+ warnings?$|cargo::unu
 # builds that finished (the step result says whether it worked)
 NOISE_RE+="|do not run 'tailremote up' while the service runs"
 NOISE_RE+='|wine client error:[0-9a-f]+: write: Bad file descriptor|Unhandled exception: 0xe0434352'
+NOISE_RE+='|failed evaluation of identifier [a-z0-9_]+ on hwnd-|InvalidOperationException: Cannot process request because the process \([0-9]+\) has exited'
 NOISE_RE+='|Skipping verification of source file PGP signatures|Using existing \$srcdir/ tree|^CMake Warning at '
 log_hits() {     # log_hits err|warn FILE: the distinct lines that look like errors / warnings
   if [[ $1 == err ]]; then
