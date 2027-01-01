@@ -366,7 +366,7 @@ ui_menu() {
 # Size-aware check list: UI_SIZEFN=FUNC (FUNC TAG prints the tag's approximate disk space in MB, -1 = unknown) switches
 # ui_check to this version. A check list cannot update text while you tick, so here every tick redraws the list:
 # ENTER (or → in text menus, double-click in windows) ticks / unticks the highlighted line, and the totals above the
-# list follow. UI_SUMFN=FUNC (FUNC MENU_MB "TICKED TAGS") prints the total lines and returns 1 when the space is not
+# list follow. Text menus: the first line ">> Next" goes on, ← = Back. Windows: a Next button. UI_SUMFN=FUNC (FUNC MENU_MB "TICKED TAGS") prints the total lines and returns 1 when the space is not
 # enough; Next then asks whether to go on anyway.
 fmt_mb() {   # 850 MB / 4.4 GB / ? (unknown)
   local m=${1:-0}
@@ -409,7 +409,8 @@ Double-click a line (or select it and press Toggle) to tick / untick it.")" --ok
       case $out in "Next") rc=3 ;; "Select all") out=__all; rc=0 ;; "Select none") out=__none; rc=0 ;; esac
       out=${out%%|*}
     else
-      local -a args=(__all "   Select all" __none "   Select none")
+      # no extra button: with one, dialog ignores the ← = Back binding of this menu; Next is a line of the list instead
+      local -a args=(__next ">> Next: go on with these ticks" __all "   Select all" __none "   Select none")
       for i in "${!tags[@]}"; do
         d=${items[$i]}
         if ((${#hs[@]})); then
@@ -418,9 +419,10 @@ Double-click a line (or select it and press Toggle) to tick / untick it.")" --ok
         fi
         args+=("${tags[$i]}" "$([[ ${states[$i]} == on ]] && echo "[x]" || echo "[ ]") $(printf '%8s' "$(fmt_mb "${sz[$i]}")")  ${d:0:100}")
       done
-      out=$(_dlg --colors --title "$title" --ok-label "Toggle" --extra-button --extra-label "Next" --cancel-label "$back" \
+      out=$(_dlg --colors --title "$title" --ok-label "Select" --cancel-label "$back" \
             ${cur:+--default-item "$cur"} \
-            --menu "$text\n\n$status\n\nENTER or → = tick / untick   Next = done   ← = back" 0 0 0 "${args[@]}"); rc=$?
+            --menu "$text\n\n$status\n\nENTER or → = tick / untick (on \">> Next\": go on)   ← = back" 0 0 0 "${args[@]}"); rc=$?
+      [[ $rc == 0 && $out == __next ]] && rc=3
     fi
     case $rc in
       0) case $out in
@@ -1215,6 +1217,23 @@ fetch_post() {
   echo "archpost.sh NOT FOUND. Fix: put it next to archinstall.sh or at /tmp/archpost.sh"
   echo "(use the shell entry of the failure menu, e.g. scp it over), then choose retry."
   return 1
+}
+
+# While you answer the menus: rank the mirrors, download opencode and archpost.sh (st_live waits for it and shows the log)
+PREP_LOG=/tmp/archinstall-prep.log
+prep_bg() {
+  exec >"$PREP_LOG" 2>&1 </dev/null
+  if command -v reflector >/dev/null; then
+    cp /etc/pacman.d/mirrorlist /tmp/mirrorlist.iso 2>/dev/null || true
+    if timeout 90 reflector --latest 20 --protocol https --sort rate --save /etc/pacman.d/mirrorlist; then
+      echo "Mirrors ranked (fastest 20 of the latest)."
+    else
+      cp /tmp/mirrorlist.iso /etc/pacman.d/mirrorlist 2>/dev/null || true; echo "Mirror ranking failed: the ISO's list is kept."
+    fi
+  fi
+  install_opencode || echo "opencode download failed (retried in stage 1)."
+  fetch_post || true
+  echo "Background preparation done."
 }
 
 # ───────────────────────────────── stages ─────────────────────────────────────
