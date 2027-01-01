@@ -765,6 +765,8 @@ CAELESTIA_RULES=(
   'import\?'                       'y'    # PGP keys
   'remove caelestia-shell-plugins-git\?'  'y'   # repo caelestia-shell replaces the plugins build; the plugins step puts it back
   'proceed with installation'      ''     # asked twice (or more): Enter every time
+  'enter a number \(default=[0-9]+\)'  ''  # "There are 2 providers available for cargo: 1) rust 2) rustup": the default
+  'enter a selection \(default=all\)'  ''  # a group ("members in group ..."): all of it
 )
 # Ollama models: "auto" = chosen by the graphics memory (VRAM), so every model fits on the GPU (see auto_models);
 # or a space-separated list of tags from ollama.com/library
