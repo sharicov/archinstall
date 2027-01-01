@@ -8,7 +8,7 @@
 # Text menus only:  ARCH_TUI=1 bash archinstall.sh        Log: /tmp/archinstall.log
 # ──────────────────────────────────────────────────────────────────────────────
 set -u
-VERSION="2027-01-01 caelestia-look"   # shown in the main menu: tells which copy is running
+VERSION="2027-01-01 install-button"   # shown in the main menu: tells which copy is running
 LOG=/tmp/archinstall.log
 SELF_URL="https://raw.githubusercontent.com/sharicov/archinstall/main/archinstall.sh"
 SELF=/tmp/archinstall.sh
@@ -353,8 +353,13 @@ _zen() { zenity "$@" 2>/dev/null; }
 ui_menu() {
   local title=$1 text=$2 back=$3 def=$4 out; shift 4
   if (( UI_GUI )); then
-    out=$(_zen --list --title="$title" --text="$(_gtxt "$text")" --ok-label="Select" --cancel-label="$back" \
-          --width=860 --height=560 --column=tag --column="Choice" --hide-column=1 --print-column=1 "$@") || return 1
+    # UI_EXTRA="LABEL|TAG": a button of its own for one entry (easier to hit on a touchscreen than a list line)
+    local -a extra=(); [[ -n ${UI_EXTRA:-} ]] && extra=(--extra-button="${UI_EXTRA%%|*}")
+    out=$(_zen --list --title="$title" --text="$(_gtxt "$text")" --ok-label="Select" --cancel-label="$back" "${extra[@]}" \
+          --width=860 --height=560 --column=tag --column="Choice" --hide-column=1 --print-column=1 "$@")
+    local rc=$?
+    if [[ -n ${UI_EXTRA:-} && $out == "${UI_EXTRA%%|*}" ]]; then out=${UI_EXTRA#*|}
+    elif (( rc != 0 )); then return 1; fi
     out=${out%%|*}
   else
     out=$(_dlg --title "$title" --ok-label "Select" --cancel-label "$back" ${def:+--default-item "$def"} \
@@ -1155,7 +1160,7 @@ menu_packages() {
 main_menu() {
   local sel=disk
   while true; do
-    sel=$(ui_menu "Arch Linux Installer ($VERSION)" "Go through each entry, then choose Install." "Quit" "$sel" \
+    sel=$(UI_EXTRA="Review and INSTALL|go" ui_menu "Arch Linux Installer ($VERSION)" "Go through each entry, then choose Install." "Quit" "$sel" \
       disk "1. Disk/space : $(disk_plan)" \
       sys  "2. System     : $HOST_NAME | $TZ_NAME | $LOCALE" \
       user "3. User       : ${USERNAME:-<not set>}" \
@@ -1970,6 +1975,10 @@ image.dialog-icon, .message-dialog image { color: @c_accent; -gtk-icon-size: 48p
 separator { background-color: @c_card; }
 CSS
 )
+  # touchscreen: taller lines and larger text, so a finger hits the intended line
+  (( TOUCH )) && css+=$'\n''columnview > listview > row, listview > row, treeview.view, list > row { padding: 14px 8px; margin: 4px 0; font-size: 1.15em; }
+button { min-height: 44px; padding: 12px 30px; font-size: 1.1em; }
+check, radio { min-width: 28px; min-height: 28px; }'
   for d in gtk-4.0 gtk-3.0; do mkdir -p "$HOME/.config/$d"; printf '%s\n' "$css" > "$HOME/.config/$d/gtk.css"; done
   printf '[Settings]\ngtk-application-prefer-dark-theme=1\ngtk-font-name=Inter 11\n' > "$HOME/.config/gtk-3.0/settings.ini"
   cp "$HOME/.config/gtk-3.0/settings.ini" "$HOME/.config/gtk-4.0/settings.ini"
