@@ -8,7 +8,7 @@
 # Text menus only:  ARCH_TUI=1 bash archinstall.sh        Log: /tmp/archinstall.log
 # ──────────────────────────────────────────────────────────────────────────────
 set -u
-VERSION="2027-01-01 touch3"   # shown in the main menu: tells which copy is running
+VERSION="2027-01-01 progress"   # shown in the main menu: tells which copy is running
 LOG=/tmp/archinstall.log
 SELF_URL="https://raw.githubusercontent.com/sharicov/archinstall/main/archinstall.sh"
 SELF=/tmp/archinstall.sh
@@ -553,6 +553,47 @@ pick() {  # pick "Title" "data" ARRAYNAME: check list; Back keeps the old select
 # ── approximate disk space: the package menus show each package's size (with the dependencies it pulls in beyond
 # the base system), the total of the menu, of the whole install and with archpost.sh's steps after the first login,
 # and warn when the Arch partition is too small. Sizes come from pacman's database (a separate copy, with [multilib]).
+# ── progress for waits: a bar with the step and a time estimate (windows: zenity --progress; text: one line) ──
+PROG_FD="" PROG_T0=0 PROG_N=0
+prog_begin() {   # prog_begin TITLE STEPS
+  PROG_N=$2 PROG_T0=$(date +%s) PROG_FD=""
+  if (( UI_GUI )); then
+    exec {PROG_FD}> >(zenity --progress --title="$1" --text="$1" --percentage=0 --auto-close --no-cancel --width=640 >/dev/null 2>&1)
+  else { printf '%s\n' "$1" >/dev/tty; } 2>/dev/null || true; fi
+}
+prog_step() {    # prog_step DONE TEXT
+  local d=$1 el eta="" pct bar
+  (( PROG_N > 0 )) || return 0
+  pct=$(( d * 100 / PROG_N )); (( pct > 99 )) && pct=99       # 100 closes the window: prog_end does that
+  el=$(( $(date +%s) - PROG_T0 ))
+  (( d > 0 && d < PROG_N )) && eta=" · about $(( el * (PROG_N - d) / d + 1 )) s left"
+  if [[ -n $PROG_FD ]]; then printf '%d\n# %s  (%d/%d%s)\n' "$pct" "$2" "$d" "$PROG_N" "$eta" >&"$PROG_FD" 2>/dev/null || true
+  else
+    bar=$(printf '%*s' $(( pct * 30 / 100 )) '' | tr ' ' '#')
+    { printf '\r  [%-30s] %3d%%  %s%s\033[K' "$bar" "$pct" "$2" "$eta" >/dev/tty; } 2>/dev/null || true
+  fi
+}
+prog_end() {
+  if [[ -n $PROG_FD ]]; then printf '100\n' >&"$PROG_FD" 2>/dev/null; exec {PROG_FD}>&-; PROG_FD=""
+  else { printf '\n' >/dev/tty; } 2>/dev/null || true; fi
+}
+prog_wait() {    # prog_wait SECONDS TITLE CMD...: SECONDS > 0 = known length (a Bluetooth search): countdown;
+  # 0 = unknown (a download): the bar fills slowly and shows the seconds so far
+  local n=$1 t=$2 i=0 pid; shift 2
+  "$@" >/dev/null 2>&1 & pid=$!
+  if (( n > 0 )); then
+    prog_begin "$t" "$n"
+    for (( i = 0; i < n; i++ )); do kill -0 "$pid" 2>/dev/null || break; prog_step "$i" "$t"; sleep 1; done
+  else
+    prog_begin "$t" 100
+    while kill -0 "$pid" 2>/dev/null; do
+      PROG_T0=$(date +%s)                                        # no estimate for an unknown length
+      prog_step $(( i < 90 ? i : 90 )) "$t: ${i} s so far"; sleep 1; i=$((i + 1))
+    done
+  fi
+  wait "$pid" 2>/dev/null; prog_end
+}
+
 POST_GB=45                # rough space of archpost.sh's default steps (drivers, Caelestia, Ollama + models, containers,
                           # themes, builds); from about 25 GB (no local AI) to 70 GB (AMD ROCm + big models)
 SPACE_RESERVE_GB=10       # kept free on top: snapshots, logs, updates
@@ -564,11 +605,15 @@ pkgdb_prep() {   # once: a pacman database as if the disk were empty (so depende
   local p
   PKGDB=$(mktemp -d); mkdir -p "$PKGDB/local"; echo 9 > "$PKGDB/local/ALPM_DB_VERSION"
   sed '/^#\[multilib\]/,/^#Include/ s/^#//' /etc/pacman.conf > "$PKGDB/pacman.conf"
-  (( UI_GUI )) || { printf 'Reading package sizes...\n' >/dev/tty; } 2>/dev/null || true
+  prog_begin "Reading package sizes (once)" 3
+  prog_step 0 "Downloading the package lists (with multilib)"
   _pm -Sy --logfile /dev/null >/dev/null 2>&1 || { rm -rf "$PKGDB/sync"; ln -s /var/lib/pacman/sync "$PKGDB/sync"; }
+  prog_step 1 "Listing the packages"
   while read -r p; do REPO_PKG[$p]=1; done < <(_pm -Slq 2>/dev/null)
+  prog_step 2 "Measuring the base system"
   mapfile -t BASE_RES < <(res_names $BASE_PKGS)
   BASE_MB=$(names_mb "${BASE_RES[@]}")
+  prog_end
 }
 res_names() {   # res_names PKG...: repo/name of the packages plus every dependency (repo packages only)
   local p; local -a r=()
@@ -588,7 +633,15 @@ pkg_mb_calc() {  # one package with the dependencies the base system does not al
   if [[ -z ${REPO_PKG[$p]:-} ]]; then echo "${AUR_MB[$p]:-300}"; return; fi
   names_mb $(res_names "$p" | grep -vxF -f <(printf '%s\n' "${BASE_RES[@]}") || true)
 }
-size_prep_pkgs() { local p; pkgdb_prep; for p; do [[ -n ${PKG_MB[$p]:-} ]] || PKG_MB[$p]=$(pkg_mb_calc "$p" 2>/dev/null || echo -1); done; }
+size_prep_pkgs() {
+  local p i=0; local -a todo=()
+  pkgdb_prep
+  for p; do [[ -n ${PKG_MB[$p]:-} ]] || todo+=("$p"); done
+  ((${#todo[@]})) || return 0
+  prog_begin "Measuring the packages of this menu" "${#todo[@]}"
+  for p in "${todo[@]}"; do prog_step "$i" "$p"; PKG_MB[$p]=$(pkg_mb_calc "$p" 2>/dev/null || echo -1); i=$((i + 1)); done
+  prog_end
+}
 pkg_size() { echo "${PKG_MB[$1]:-0}"; }
 install_mb() {   # install_mb PKG...: base system + these packages, shared dependencies counted once
   local p a=0; local -a r=()
@@ -625,7 +678,8 @@ pkgs_note() { [[ -n $PKGDB ]] && echo ", about $(fmt_mb "$(install_mb $(psel_on)
 # The ISO has no bluez: it is downloaded into the live system's RAM (needs the internet, which the install needs anyway).
 BT_PAIRED=()                  # "MAC name" of the devices paired here
 bt_live() {
-  command -v bluetoothctl >/dev/null || pacman -S --needed --noconfirm bluez bluez-utils >/dev/null 2>&1 \
+  command -v bluetoothctl >/dev/null || prog_wait 0 "Downloading the Bluetooth tools (bluez) into RAM" pacman -S --needed --noconfirm bluez bluez-utils
+  command -v bluetoothctl >/dev/null \
     || { msg "The Bluetooth tools (bluez) could not be downloaded. Check the internet connection."; return 1; }
   rfkill unblock bluetooth 2>/dev/null || true
   systemctl start bluetooth 2>/dev/null || { msg "The Bluetooth service does not start: no Bluetooth adapter?"; return 1; }
@@ -703,8 +757,7 @@ bt_pair() {   # main menu entry: search, pick, pair (passkey shown), trust, conn
   bt_live || return 0
   ui_msg "Bluetooth keyboard / mouse" "Put the keyboard or mouse into pairing mode now (usually: hold its Bluetooth / connect key until the light blinks fast).\n\nAfter OK the computer searches for 15 seconds."
   while true; do
-    (( UI_GUI )) || dialog --infobox "Searching for Bluetooth devices (15 s) ..." 3 50 >/dev/tty
-    bluetoothctl --timeout 15 scan on >/dev/null 2>&1 || true
+    prog_wait 15 "Searching for Bluetooth devices" bluetoothctl --timeout 15 scan on
     devs=(); local -a other=(); local info kind st
     while read -r _ mac name; do
       [[ $mac =~ ^([0-9A-F]{2}:){5}[0-9A-F]{2}$ ]] || continue
@@ -1779,14 +1832,18 @@ gui_bootstrap() {
   mount -o remount,size=75% /run/archiso/cowspace 2>/dev/null || true
   # the keyring step above refreshed the package lists; if it could not, refresh them here
   compgen -G '/var/lib/pacman/sync/extra.db' >/dev/null || pacman -Sy >>"$GUI_LOG" 2>&1 || true
-  if ! pacman -S --needed --noconfirm "${pk[@]}" >>"$GUI_LOG" 2>&1; then
+  local mb
+  mb=$(pacman -Sp --needed --print-format '%s' "${pk[@]}" 2>/dev/null | awk '{s+=$1} END{printf "%d", s/1048576+0.5}')
+  echo "   about ${mb:-?} MB to download; pacman shows each file and the total with the time left:"
+  # script: pacman keeps a terminal (its progress bars need one) while everything also goes to the log
+  if ! script -qefc "pacman -S --needed --noconfirm ${pk[*]}" -a "$GUI_LOG" >/dev/tty 2>&1; then
     echo "Graphical menus not available, the download failed:"; grep -E '^error|target not found|not enough|failed' "$GUI_LOG" | tail -n 4 | sed 's/^/   /'
     echo "Text menus instead (log: $GUI_LOG)."; sleep 8; return 1
   fi
   # on-screen keys: optional. Without them the windows still work by touch (tap rows, buttons, check boxes);
   # only typing (names, passwords) then needs the keyboard
   if (( TOUCH )); then
-    if pacman -Si wvkbd &>/dev/null && pacman -S --needed --noconfirm wvkbd >>"$GUI_LOG" 2>&1; then
+    if pacman -Si wvkbd &>/dev/null && script -qefc "pacman -S --needed --noconfirm wvkbd" -a "$GUI_LOG" >/dev/tty 2>&1; then
       echo "On-screen keys: wvkbd." | tee -a "$GUI_LOG"
     else
       echo "On-screen keys not available (wvkbd is not in the repositories of this ISO): tap the windows; typing needs the keyboard." | tee -a "$GUI_LOG"; sleep 4
