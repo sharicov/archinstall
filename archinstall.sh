@@ -8,7 +8,7 @@
 # Text menus only:  ARCH_TUI=1 bash archinstall.sh        Log: /tmp/archinstall.log
 # ──────────────────────────────────────────────────────────────────────────────
 set -u
-VERSION="2027-01-01 progress"   # shown in the main menu: tells which copy is running
+VERSION="2027-01-01 phone-hid"   # shown in the main menu: tells which copy is running
 LOG=/tmp/archinstall.log
 SELF_URL="https://raw.githubusercontent.com/sharicov/archinstall/main/archinstall.sh"
 SELF=/tmp/archinstall.sh
@@ -686,7 +686,8 @@ bt_live() {
   sleep 1
   bluetoothctl power on >/dev/null 2>&1 || { msg "No Bluetooth adapter found (or it is switched off in the firmware settings)."; return 1; }
   bluetoothctl pairable on >/dev/null 2>&1 || true
-  bluetoothctl discoverable on >/dev/null 2>&1 || true      # visible as "archiso" for 3 minutes
+  bluetoothctl discoverable-timeout 0 >/dev/null 2>&1 || true
+  bluetoothctl discoverable on >/dev/null 2>&1 || true      # visible as "archiso" while the installer runs
 }
 bt_wait_box() {   # a message that does not wait for OK (the keyboard being paired cannot press it); prints a PID to kill
   if (( UI_GUI )); then zenity --info --title="$1" --text="$(_gtxt "$2")" --width=600 --no-wrap >/dev/null 2>&1 & echo $!
@@ -725,7 +726,17 @@ bt_session() {   # bt_session MAC NAME: one bluetoothctl session (its agent stay
   fi
   if bt_is "$mac" Paired; then
     bt_send "trust $mac"                                   # trusted: it reconnects by itself at every boot
-    bt_is "$mac" Connected || { bt_send "connect $mac"; bt_wait 20 'Connection successful|Failed to connect|br-connection' || true; }
+    if bt_is "$mac" Connected; then :
+    elif bluetoothctl info "$mac" 2>/dev/null | grep -q 'Icon: phone'; then
+      # a phone used as keyboard / mouse (an app in HID mode) connects by itself: the computer connecting to it
+      # only reaches its audio / HID services and is refused ("Connection refused (111)", "br-connection-create-socket")
+      bt_send "discoverable on"
+      local box2; box2=$(bt_wait_box "Bluetooth: phone as keyboard / mouse" "Now, in the keyboard / mouse app on $name, choose this computer (\"archiso\") and connect.\n\nIf the app shows an error (e.g. \"input mode is not responding\"), switch airplane mode on and off on the phone, or restart it, then connect again.\n\nWaiting up to 90 seconds ...")
+      bt_wait 90 "Device $mac Connected: yes|BREDR $mac Connected: yes" || true
+      (( box2 > 0 )) && kill "$box2" 2>/dev/null
+    else
+      bt_send "connect $mac"; bt_wait 20 'Connection successful|Failed to connect|br-connection' || true
+    fi
     # a connection request from the device itself may need an answer
     bt_clean | grep -qE 'Authorize service.*\(yes/no\)' && bt_send yes
     sleep 2
