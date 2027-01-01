@@ -249,6 +249,7 @@ fstrim.timer|Weekly TRIM|on
 paccache.timer|Pacman cache cleanup|on
 grub-btrfsd|Btrfs snapshots in GRUB menu|on
 greetd|TUI login manager|on
+bluetooth|Bluetooth from the first boot (keyboards and mice work at the login screen)|on
 docker|Docker daemon|on
 libvirtd|libvirt daemon|on
 ollama|Ollama server|on'
@@ -362,11 +363,92 @@ ui_menu() {
   printf '%s\n' "$out"
 }
 
+# Size-aware check list: UI_SIZEFN=FUNC (FUNC TAG prints the tag's approximate disk space in MB, -1 = unknown) switches
+# ui_check to this version. A check list cannot update text while you tick, so here every tick redraws the list:
+# ENTER (or → in text menus, double-click in windows) ticks / unticks the highlighted line, and the totals above the
+# list follow. UI_SUMFN=FUNC (FUNC MENU_MB "TICKED TAGS") prints the total lines and returns 1 when the space is not
+# enough; Next then asks whether to go on anyway.
+fmt_mb() {   # 850 MB / 4.4 GB / ? (unknown)
+  local m=${1:-0}
+  if (( m < 0 )); then echo "?"
+  elif (( m < 1024 )); then echo "$m MB"
+  else awk -v m="$m" 'BEGIN{printf "%.1f GB", m/1024}'; fi
+}
+_ui_sum_plain() { echo "Selected here: about $(fmt_mb "$1")"; }
+_ui_check_sized() {
+  local title=$1 text=$2 back=$3 i k d out rc cur="" ticked sum status short; shift 3
+  local -a tags=() items=() states=() sz=() hs=()
+  while (($#)); do tags+=("$1"); items+=("$2"); states+=("$3"); shift 3; done
+  for i in "${!tags[@]}"; do sz[$i]=$("$UI_SIZEFN" "${tags[$i]}"); done
+  [[ -n ${UI_COLS:-} ]] && IFS='|' read -ra hs <<<"$UI_COLS"
+  while true; do
+    ticked="" sum=0
+    for i in "${!tags[@]}"; do
+      [[ ${states[$i]} == on ]] || continue
+      ticked+="${tags[$i]} "; (( ${sz[$i]:-0} > 0 )) && sum=$(( sum + sz[i] ))
+    done
+    short=0; status=$("${UI_SUMFN:-_ui_sum_plain}" "$sum" "$ticked") || short=1
+    if (( UI_GUI )); then
+      local -a rows=() cols=(--column=tag --column="On" --column="Size")
+      if ((${#hs[@]})); then for k in "${hs[@]}"; do cols+=(--column="$k"); done; else cols+=(--column="Item"); fi
+      for i in "${!tags[@]}"; do
+        rows+=("${tags[$i]}" "$([[ ${states[$i]} == on ]] && echo "✔" || echo "")" "$(fmt_mb "${sz[$i]}")")
+        if ((${#hs[@]})); then
+          local -a fs=(); IFS='|' read -ra fs <<<"${items[$i]}"
+          while (( ${#fs[@]} < ${#hs[@]} )); do fs+=(""); done
+          rows+=("${fs[@]:0:${#hs[@]}}")
+        else rows+=("${items[$i]}"); fi
+      done
+      out=$(_zen --list --title="$title" --text="$(_gtxt "$text
+
+$status
+
+Double-click a line (or select it and press Toggle) to tick / untick it.")" --ok-label="Toggle" --cancel-label="$back" \
+           --extra-button="Next" --extra-button="Select all" --extra-button="Select none" --width=1020 --height=680 \
+           "${cols[@]}" --hide-column=1 --print-column=1 "${rows[@]}"); rc=$?
+      case $out in "Next") rc=3 ;; "Select all") out=__all; rc=0 ;; "Select none") out=__none; rc=0 ;; esac
+      out=${out%%|*}
+    else
+      local -a args=(__all "   Select all" __none "   Select none")
+      for i in "${!tags[@]}"; do
+        d=${items[$i]}
+        if ((${#hs[@]})); then
+          local -a fs=(); IFS='|' read -ra fs <<<"$d"; while (( ${#fs[@]} < 4 )); do fs+=(""); done
+          d=$(printf '%-22.22s %-8s %-16s %s' "${fs[@]:0:4}")
+        fi
+        args+=("${tags[$i]}" "$([[ ${states[$i]} == on ]] && echo "[x]" || echo "[ ]") $(printf '%8s' "$(fmt_mb "${sz[$i]}")")  ${d:0:100}")
+      done
+      out=$(_dlg --colors --title "$title" --ok-label "Toggle" --extra-button --extra-label "Next" --cancel-label "$back" \
+            ${cur:+--default-item "$cur"} \
+            --menu "$text\n\n$status\n\nENTER or → = tick / untick   Next = done   ← = back" 0 0 0 "${args[@]}"); rc=$?
+    fi
+    case $rc in
+      0) case $out in
+           __all)  for i in "${!states[@]}"; do states[$i]=on; done ;;
+           __none) for i in "${!states[@]}"; do states[$i]=off; done ;;
+           "") ;;
+           *) for i in "${!tags[@]}"; do
+                [[ ${tags[$i]} == "$out" ]] || continue
+                [[ ${states[$i]} == on ]] && states[$i]=off || states[$i]=on
+              done ;;
+         esac
+         [[ -n $out ]] && cur=$out ;;
+      3) if (( short )); then
+           ui_yesno "Not enough disk space" "$status\n\nGo on anyway?" "Go on anyway" "Back" defaultno || continue
+         fi
+         for i in "${!tags[@]}"; do [[ ${states[$i]} == on ]] && printf '%s\n' "${tags[$i]}"; done
+         return 0 ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
 # ui_check TITLE TEXT BACK_LABEL  tag item on|off ...   -> prints the ticked tags, one per line
 # "Select all" / "Select none" buttons redraw the list. UI_COLS="Head1|Head2|..." = each item is "f1|f2|..." and is
 # shown as columns (windows) or as one line (text menus).
 ui_check() {
   local title=$1 text=$2 back=$3 k d s rc out i; shift 3
+  [[ -n ${UI_SIZEFN:-} ]] && { _ui_check_sized "$title" "$text" "$back" "$@"; return; }
   local -a tags=() items=() states=()
   while (($#)); do tags+=("$1"); items+=("$2"); states+=("$3"); shift 3; done
   while true; do
@@ -457,6 +539,151 @@ pick() {  # pick "Title" "data" ARRAYNAME: check list; Back keeps the old select
   out=$(ui_check "$title" "Tick what you want." "Back" "${args[@]}") || return 0
   while IFS='|' read -r k d s; do [[ -n $k ]] && S[$k]=off; done <<<"$data"
   while read -r k; do [[ -n $k ]] && S[$k]=on; done <<<"$out"
+}
+
+# ── approximate disk space: the package menus show each package's size (with the dependencies it pulls in beyond
+# the base system), the total of the menu, of the whole install and with archpost.sh's steps after the first login,
+# and warn when the Arch partition is too small. Sizes come from pacman's database (a separate copy, with [multilib]).
+POST_GB=45                # rough space of archpost.sh's default steps (drivers, Caelestia, Ollama + models, containers,
+                          # themes, builds); from about 25 GB (no local AI) to 70 GB (AMD ROCm + big models)
+SPACE_RESERVE_GB=10       # kept free on top: snapshots, logs, updates
+declare -A PKG_MB=() REPO_PKG=() AUR_MB=([caelestia-cli]=900)
+PKGDB="" BASE_MB=0; declare -a BASE_RES=()
+_pm() { pacman --config "$PKGDB/pacman.conf" --dbpath "$PKGDB" "$@"; }
+pkgdb_prep() {   # once: a pacman database as if the disk were empty (so dependencies count), with [multilib]
+  [[ -n $PKGDB ]] && return 0
+  local p
+  PKGDB=$(mktemp -d); mkdir -p "$PKGDB/local"; echo 9 > "$PKGDB/local/ALPM_DB_VERSION"
+  sed '/^#\[multilib\]/,/^#Include/ s/^#//' /etc/pacman.conf > "$PKGDB/pacman.conf"
+  (( UI_GUI )) || { printf 'Reading package sizes...\n' >/dev/tty; } 2>/dev/null || true
+  _pm -Sy --logfile /dev/null >/dev/null 2>&1 || { rm -rf "$PKGDB/sync"; ln -s /var/lib/pacman/sync "$PKGDB/sync"; }
+  while read -r p; do REPO_PKG[$p]=1; done < <(_pm -Slq 2>/dev/null)
+  mapfile -t BASE_RES < <(res_names $BASE_PKGS)
+  BASE_MB=$(names_mb "${BASE_RES[@]}")
+}
+res_names() {   # res_names PKG...: repo/name of the packages plus every dependency (repo packages only)
+  local p; local -a r=()
+  for p; do [[ -n ${REPO_PKG[$p]:-} ]] && r+=("$p"); done
+  ((${#r[@]})) || return 0
+  _pm -Sp --print-format '%r/%n' "${r[@]}" 2>/dev/null | grep / || true
+}
+names_mb() {    # names_mb repo/name...: installed size + the download pacman keeps in its cache, in MB
+  (($#)) || { echo 0; return; }
+  LC_ALL=C _pm -Si "$@" 2>/dev/null | awk -F': *' '/^(Download|Installed) Size/ {
+      split($2, a, " "); v = a[1]; u = a[2]
+      s += (u == "GiB") ? v * 1024 : (u == "KiB") ? v / 1024 : (u == "B") ? v / 1048576 : v
+    } END { printf "%d", s + 0.5 }'
+}
+pkg_mb_calc() {  # one package with the dependencies the base system does not already have; AUR: estimate
+  local p=$1
+  if [[ -z ${REPO_PKG[$p]:-} ]]; then echo "${AUR_MB[$p]:-300}"; return; fi
+  names_mb $(res_names "$p" | grep -vxF -f <(printf '%s\n' "${BASE_RES[@]}") || true)
+}
+size_prep_pkgs() { local p; pkgdb_prep; for p; do [[ -n ${PKG_MB[$p]:-} ]] || PKG_MB[$p]=$(pkg_mb_calc "$p" 2>/dev/null || echo -1); done; }
+pkg_size() { echo "${PKG_MB[$1]:-0}"; }
+install_mb() {   # install_mb PKG...: base system + these packages, shared dependencies counted once
+  local p a=0; local -a r=()
+  for p; do [[ -n ${REPO_PKG[$p]:-} ]] && r+=("$p") || a=$(( a + ${AUR_MB[$p]:-300} )); done
+  echo $(( $(names_mb $( { printf '%s\n' "${BASE_RES[@]}"; res_names "${r[@]}"; } | sort -u)) + a ))
+}
+target_gib() { [[ -n $MODE ]] && echo "$ARCH_GIB" || echo 0; }
+space_lines() {  # space_lines INSTALL_MB: the install + archpost totals against the Arch partition; 1 = too small
+  local i=$1 all t rc=0
+  all=$(( i + POST_GB * 1024 )); t=$(target_gib)
+  echo "Whole install: about $(fmt_mb "$i") (base system included) · with archpost.sh's default steps after the first login: about $(fmt_mb "$all")"
+  if (( t == 0 )); then echo "Choose the disk (entry 1) to check whether it fits."; return 0; fi
+  echo "Arch partition: $t GiB"
+  if (( i > (t - SPACE_RESERVE_GB) * 1024 )); then
+    echo "\Z1\ZbWARNING: the Arch partition is too small for these packages (keep $SPACE_RESERVE_GB GB free for snapshots and updates).\Zn"; rc=1
+  elif (( all > (t - SPACE_RESERVE_GB) * 1024 )); then
+    echo "\Z1\ZbWARNING: the packages fit, but archpost.sh's steps after the first login need about $POST_GB GB more: choose a bigger Arch partition, or fewer archpost.sh steps later.\Zn"; rc=1
+  fi
+  return $rc
+}
+PKG_MENU_TAGS=""        # the tags of the package menu that is open (its ticks replace PSEL's in the totals)
+pkgs_sum() {     # UI_SUMFN of the package menus
+  local k; local -a all=()
+  for k in "${!PSEL[@]}"; do [[ ${PSEL[$k]} == on && " $PKG_MENU_TAGS " != *" $k "* ]] && all+=("$k"); done
+  all+=($2)
+  echo "Ticked in this menu: about $(fmt_mb "$1") (each package with what it pulls in)"
+  space_lines "$(install_mb "${all[@]}")"
+}
+
+psel_on() { local k; for k in "${!PSEL[@]}"; do [[ ${PSEL[$k]} == on ]] && echo "$k"; done; return 0; }
+pkgs_note() { [[ -n $PKGDB ]] && echo ", about $(fmt_mb "$(install_mb $(psel_on))") with the base system"; return 0; }   # after the first package menu
+# ── Bluetooth keyboard / mouse: paired here, in the live system, and copied into the new system, so it works at the
+# login screen of the first boot. The pairing keys belong to this computer's Bluetooth adapter, so they stay valid.
+# The ISO has no bluez: it is downloaded into the live system's RAM (needs the internet, which the install needs anyway).
+BT_PAIRED=()                  # "MAC name" of the devices paired here
+bt_live() {
+  command -v bluetoothctl >/dev/null || pacman -S --needed --noconfirm bluez bluez-utils >/dev/null 2>&1 \
+    || { msg "The Bluetooth tools (bluez) could not be downloaded. Check the internet connection."; return 1; }
+  rfkill unblock bluetooth 2>/dev/null || true
+  systemctl start bluetooth 2>/dev/null || { msg "The Bluetooth service does not start: no Bluetooth adapter?"; return 1; }
+  sleep 1
+  bluetoothctl power on >/dev/null 2>&1 || { msg "No Bluetooth adapter found (or it is switched off in the firmware settings)."; return 1; }
+}
+bt_wait_box() {   # a message that does not wait for OK (the keyboard being paired cannot press it); prints a PID to kill
+  if (( UI_GUI )); then zenity --info --title="$1" --text="$(_gtxt "$2")" --width=600 --no-wrap >/dev/null 2>&1 & echo $!
+  else dialog --colors --title "$1" --infobox "$2" 0 0 >/dev/tty; echo 0; fi
+}
+bt_pair() {   # main menu entry: search, pick, pair (passkey shown), trust, connect
+  local c mac name log pid box=0 i pk; local -a devs=()
+  bt_live || return 0
+  ui_msg "Bluetooth keyboard / mouse" "Put the keyboard or mouse into pairing mode now (usually: hold its Bluetooth / connect key until the light blinks fast).\n\nAfter OK the computer searches for 15 seconds."
+  while true; do
+    (( UI_GUI )) || dialog --infobox "Searching for Bluetooth devices (15 s) ..." 3 50 >/dev/tty
+    bluetoothctl --timeout 15 scan on >/dev/null 2>&1 || true
+    devs=()
+    while read -r _ mac name; do
+      [[ $mac =~ ^([0-9A-F]{2}:){5}[0-9A-F]{2}$ ]] || continue
+      [[ -n $name && $name != "${mac//:/-}" ]] || continue          # unnamed devices: rarely a keyboard
+      devs+=("$mac" "$name$(bluetoothctl info "$mac" 2>/dev/null | grep -q 'Paired: yes' && echo "  (paired)")")
+    done < <(bluetoothctl devices 2>/dev/null)
+    c=$(ui_menu "Bluetooth keyboard / mouse" "Pick the device (search again if it is missing):" "Back" "" "${devs[@]}" rescan "Search again") || return 0
+    [[ $c == rescan ]] && continue
+    break
+  done
+  mac=$c; name=$(bluetoothctl info "$mac" 2>/dev/null | sed -n 's/^\s*Name: //p')
+  if ! bluetoothctl info "$mac" 2>/dev/null | grep -q 'Paired: yes'; then
+    log=$(mktemp)
+    timeout 60 bluetoothctl --agent KeyboardDisplay pair "$mac" >"$log" 2>&1 & pid=$!
+    for i in $(seq 1 20); do                                   # a keyboard usually asks for a passkey within seconds
+      pk=$(grep -oE 'Passkey: ?[0-9]{6}' "$log" | grep -oE '[0-9]{6}' | tail -n1)
+      [[ -n $pk ]] && break; kill -0 "$pid" 2>/dev/null || break; sleep 0.5
+    done
+    if [[ -n $pk ]]; then
+      box=$(bt_wait_box "Bluetooth pairing" "On the Bluetooth keyboard $name, type\n\n        $pk\n\nand press Enter (on that keyboard). Waiting up to a minute ...")
+    else
+      box=$(bt_wait_box "Bluetooth pairing" "Pairing with $name ... (accept on the device if it asks)")
+    fi
+    wait "$pid" 2>/dev/null || true
+    (( box > 0 )) && kill "$box" 2>/dev/null
+    if ! bluetoothctl info "$mac" 2>/dev/null | grep -q 'Paired: yes'; then
+      msg "Pairing with $name did not work.\n\n$(grep -iE 'fail|error|not available' "$log" | tail -n3)\n\nPut it into pairing mode again and retry (entry 7)."
+      rm -f "$log"; return 0
+    fi
+    rm -f "$log"
+  fi
+  bluetoothctl trust "$mac" >/dev/null 2>&1 || true            # trusted: it reconnects by itself at every boot
+  bluetoothctl connect "$mac" >/dev/null 2>&1 || true
+  [[ " ${BT_PAIRED[*]} " == *" $mac "* ]] || BT_PAIRED+=("$mac" "$name")
+  SSEL[bluetooth]=on
+  msg "$name is paired and trusted. It is copied into the new system, and the Bluetooth service starts at boot, so it works at the login screen.\n\nNote: if this computer also runs Windows (or another system) with the same device, pairing there again replaces the keys: then pair it again in Arch (bluetoothctl, or the Bluetooth step of archpost.sh)."
+}
+bt_menu_line() {
+  local i n=""; for (( i = 1; i < ${#BT_PAIRED[@]}; i += 2 )); do n+="${n:+, }${BT_PAIRED[$i]}"; done
+  echo "${n:-none paired (optional: a Bluetooth keyboard / mouse for the first login)}"
+}
+bt_copy() {   # in the install: the pairings of the live system into the new one
+  local d
+  (( ${#BT_PAIRED[@]} )) || return 0
+  [[ -d /var/lib/bluetooth ]] || return 0
+  install -d -m 700 /mnt/var/lib/bluetooth
+  cp -a /var/lib/bluetooth/. /mnt/var/lib/bluetooth/
+  # the adapter switches itself on at boot (bluez default; set in case an older main.conf says otherwise)
+  [[ -f /mnt/etc/bluetooth/main.conf ]] && sed -i -E 's/^#?\s*AutoEnable\s*=.*/AutoEnable=true/' /mnt/etc/bluetooth/main.conf
+  for d in /mnt/var/lib/bluetooth/*/; do echo "   Bluetooth pairings copied for adapter $(basename "$d")"; done
 }
 
 count_on() { local -n S=$1; local n=0 v; for v in "${S[@]}"; do [[ $v == on ]] && ((n++)); done; echo $n; }
@@ -698,7 +925,9 @@ menu_packages() {
       items+=("$c" "${CAT_TITLE[$c]}  ($n/$tot)")
     done
     sel=$(ui_menu "Packages" "Pick a category:" "Back" "$sel" "${items[@]}") || return 0
-    pick "${CAT_TITLE[$sel]}" "${CAT_PKGS[$sel]}" PSEL
+    PKG_MENU_TAGS=$(cut -d'|' -f1 <<<"${CAT_PKGS[$sel]}" | tr '\n' ' ')
+    size_prep_pkgs $PKG_MENU_TAGS
+    UI_SIZEFN=pkg_size UI_SUMFN=pkgs_sum pick "${CAT_TITLE[$sel]}" "${CAT_PKGS[$sel]}" PSEL
   done
 }
 
@@ -709,9 +938,10 @@ main_menu() {
       disk "1. Disk/space : $(disk_plan)" \
       sys  "2. System     : $HOST_NAME | $TZ_NAME | $LOCALE" \
       user "3. User       : ${USERNAME:-<not set>}" \
-      pkgs "4. Packages   : $(count_on PSEL) selected" \
+      pkgs "4. Packages   : $(count_on PSEL) selected$(pkgs_note)" \
       svcs "5. Services   : $(count_on SSEL) to enable" \
       opts "6. Options    : $(count_on OSEL) active" \
+      bt   "7. Bluetooth  : $(bt_menu_line)" \
       go   ">> Review and INSTALL") || {
         if ui_yesno "Quit" "Quit the installer?" "Quit" "Back" defaultno; then (( UI_GUI )) && : > "$GUI_QUIT"; exit 0; fi
         sel=disk; continue; }
@@ -722,6 +952,7 @@ main_menu() {
       pkgs) menu_packages ;;
       svcs) pick "Services to enable at boot" "$SVC_LIST" SSEL ;;
       opts) pick "Options" "$OPT_LIST" OSEL ;;
+      bt)   bt_pair ;;
       go)   review && return 0 ;;
     esac
   done
@@ -740,14 +971,19 @@ review() {
     for k in "${!PSEL[@]}"; do [[ ${PSEL[$k]} == on ]] && ! pacman -Si "$k" &>/dev/null && aur+=" $k"; done
     [[ -z $aur ]] || { OSEL[yay]=on; msg "These packages come from the AUR, so the yay option was switched on:\n$aur"; }
   fi
+  local space; pkgdb_prep; space=$(space_lines "$(install_mb $(psel_on))") || true
   ui_yesno "Summary" "Target:   $(disk_plan)
 Host:     $HOST_NAME   TZ: $TZ_NAME   Locale: $LOCALE
 User:     $USERNAME
 Packages: $(count_on PSEL)   Services: $(count_on SSEL)   Options: $(count_on OSEL)
+Bluetooth: $( (( ${#BT_PAIRED[@]} )) && echo "$(bt_menu_line) (copied into the new system)" || echo "service $( [[ ${SSEL[bluetooth]:-off} == on ]] && echo "on at boot" || echo "off" ), nothing paired" )
 $( [[ ${OSEL[defer]} == on ]] && echo "After the first login: VMs, Docker, gaming, big GUI tools (option defer)" )
 
 $(parts_line)
 Subvolumes: @ @home @log @snapshots @pkg @docker @ollama @libvirt$( (( RAM_MB < 4096 )) && echo " @swap (swap file: low RAM)" )
+
+Disk space (approximate):
+$space
 
 Continue?" "Continue" "Back" || return 1
   case $MODE in
@@ -1310,6 +1546,7 @@ WRAP
 st_services() {
   local u unit f d
   mount_target
+  bt_copy
   [[ ${OSEL[aihelper]:-off} == on ]] && SSEL[ollama]=on     # the AI helper needs the Ollama server
   for u in "${!SSEL[@]}"; do
     [[ ${SSEL[$u]} == on ]] || continue
