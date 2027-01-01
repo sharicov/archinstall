@@ -8,6 +8,7 @@
 # Text menus only:  ARCH_TUI=1 bash archinstall.sh        Log: /tmp/archinstall.log
 # ──────────────────────────────────────────────────────────────────────────────
 set -u
+VERSION="2027-01-01 touch+btlog"   # shown in the main menu: tells which copy is running
 LOG=/tmp/archinstall.log
 SELF_URL="https://raw.githubusercontent.com/sharicov/archinstall/main/archinstall.sh"
 SELF=/tmp/archinstall.sh
@@ -1018,7 +1019,7 @@ menu_packages() {
 main_menu() {
   local sel=disk
   while true; do
-    sel=$(ui_menu "Arch Linux Installer" "Go through each entry, then choose Install." "Quit" "$sel" \
+    sel=$(ui_menu "Arch Linux Installer ($VERSION)" "Go through each entry, then choose Install." "Quit" "$sel" \
       disk "1. Disk/space : $(disk_plan)" \
       sys  "2. System     : $HOST_NAME | $TZ_NAME | $LOCALE" \
       user "3. User       : ${USERNAME:-<not set>}" \
@@ -1741,16 +1742,21 @@ GUI_LOG=/tmp/archinstall-gui.log
 TOUCH=0
 live_touch() { udevadm info --export-db 2>/dev/null | grep -q '^E: ID_INPUT_TOUCHSCREEN=1'; }
 gui_bootstrap() {
-  [[ ${ARCH_TUI:-0} == 1 ]] && return 1
-  [[ -z ${SSH_CONNECTION:-} && $(tty 2>/dev/null) == /dev/tty[0-9]* ]] || return 1     # the machine's own console
-  compgen -G '/dev/dri/card*' >/dev/null || return 1                                   # a display driver
-  (( RAM_MB >= 3584 )) || return 1                                                     # everything lands in RAM
+  local why="" t
+  # the terminal of this process: "tty" would print /dev/tty (this copy reads from /dev/tty after the restart)
+  t=$(ps -o tty= -p $$ 2>/dev/null | tr -d ' ')
+  if   [[ ${ARCH_TUI:-0} == 1 ]]; then why="ARCH_TUI=1"
+  elif [[ -n ${SSH_CONNECTION:-} || $t == pts/* ]]; then why="not on the machine's own screen (SSH or a terminal window: $t)"
+  elif ! compgen -G '/dev/dri/card*' >/dev/null; then why="no display driver (/dev/dri/card* missing)"
+  elif (( RAM_MB < 3584 )); then why="only $RAM_MB MB RAM (3584 needed: everything lands in RAM)"
+  fi
+  if [[ -n $why ]]; then echo "text menus: $why" | tee -a "$GUI_LOG"; sleep 2; return 1; fi
   live_touch && TOUCH=1
   local -a pk=(zenity ttf-dejavu)
   if (( TOUCH )); then pk+=(labwc wvkbd); else pk+=(cage); fi
-  echo "Preparing the graphical menus (${pk[*]}, into RAM)$( (( TOUCH )) && echo ", touchscreen: on-screen keys" ) ..."
+  echo "Preparing the graphical menus (${pk[*]}, into RAM)$( (( TOUCH )) && echo ", touchscreen found: on-screen keys" ) ..." | tee -a "$GUI_LOG"
   mount -o remount,size=75% /run/archiso/cowspace 2>/dev/null || true
-  pacman -S --needed --noconfirm "${pk[@]}" >>"$GUI_LOG" 2>&1 || { echo "Graphical menus not available (see $GUI_LOG): text menus."; return 1; }
+  pacman -S --needed --noconfirm "${pk[@]}" >>"$GUI_LOG" 2>&1 || { echo "Graphical menus not available (package download failed, see $GUI_LOG): text menus."; sleep 3; return 1; }
   return 0
 }
 save_answers() {   # in the graphical copy: everything the menus decided
