@@ -8,7 +8,7 @@
 # Text menus only:  ARCH_TUI=1 bash archinstall.sh        Log: /tmp/archinstall.log
 # ──────────────────────────────────────────────────────────────────────────────
 set -u
-VERSION="2027-01-01 phone-hid"   # shown in the main menu: tells which copy is running
+VERSION="2027-01-01 caelestia-look"   # shown in the main menu: tells which copy is running
 LOG=/tmp/archinstall.log
 SELF_URL="https://raw.githubusercontent.com/sharicov/archinstall/main/archinstall.sh"
 SELF=/tmp/archinstall.sh
@@ -518,10 +518,11 @@ ui_msg() {   # ui_msg TITLE TEXT
   return 0
 }
 
-ui_text() {   # ui_text TITLE FILE: a scrollable text (arrows, PgUp/PgDn, or touch / wheel in windows); closing hides it
-  if (( UI_GUI )); then _zen --text-info --title="$1" --filename="$2" --width=980 --height=640 --ok-label="Hide log" --cancel-label="Hide log" --font="monospace 9"
-  else dialog --title "$1" --exit-label "Hide log" --textbox "$2" 0 0 >/dev/tty; fi
-  return 0
+ui_text() {   # ui_text TITLE FILE: a scrollable text (arrows, PgUp/PgDn, or touch / wheel in windows)
+  # 0 = Refresh pressed (windows only: their text view always has two buttons, so the second one refreshes), 1 = Hide
+  if (( UI_GUI )); then
+    _zen --text-info --title="$1" --filename="$2" --width=980 --height=640 --ok-label="Refresh" --cancel-label="Hide log" --font="monospace 9"
+  else dialog --title "$1" --exit-label "Hide log" --textbox "$2" 0 0 >/dev/tty; return 1; fi
 }
 
 ui_input() {   # ui_input TITLE TEXT DEFAULT [BACK_LABEL]   -> prints the text
@@ -676,6 +677,68 @@ pkgs_note() { [[ -n $PKGDB ]] && echo ", about $(fmt_mb "$(install_mb $(psel_on)
 # ── Bluetooth keyboard / mouse: paired here, in the live system, and copied into the new system, so it works at the
 # login screen of the first boot. The pairing keys belong to this computer's Bluetooth adapter, so they stay valid.
 # The ISO has no bluez: it is downloaded into the live system's RAM (needs the internet, which the install needs anyway).
+# ── automatic Bluetooth at the start, no dialogs: the adapter goes on, visible as "archiso" and pairable, and it keeps
+# searching in the background while you answer the menus. Any keyboard, mouse or game pad in pairing mode pairs,
+# is trusted and connects by itself ("Just Works": this side asks nothing, so no passkey is needed), so a PC without
+# any other input can be controlled once its Bluetooth keyboard is in pairing mode. Skips itself without an adapter.
+# ARCH_NOBT=1 switches it off. Log: /tmp/archinstall-bt-auto.log. Menu entry 7 (manual pairing) pauses it.
+BT_AUTO_PID="" BT_AUTO_LOG=/tmp/archinstall-bt-auto.log BT_MANUAL=/tmp/archinstall-bt.manual
+bt_auto_start() {
+  [[ ${ARCH_NOBT:-0} == 1 ]] && return 0
+  compgen -G '/sys/class/bluetooth/hci*' >/dev/null || return 0
+  ( bt_auto_loop ) >>"$BT_AUTO_LOG" 2>&1 </dev/null &
+  BT_AUTO_PID=$!
+}
+bt_auto_stop() {
+  [[ -n $BT_AUTO_PID ]] || return 0
+  kill "$BT_AUTO_PID" 2>/dev/null; pkill -f 'archinstall-bt-auto.session' 2>/dev/null; BT_AUTO_PID=""
+  bluetoothctl scan off >/dev/null 2>&1 || true
+}
+bt_auto_loop() {
+  local fifo fd mac name info i now; local -A last=()
+  echo "$(date +%T) automatic Bluetooth: start"
+  for i in $(seq 1 30); do                                    # the pacman lock: another download may be running
+    command -v bluetoothctl >/dev/null && break
+    [[ -e /var/lib/pacman/db.lck ]] && { sleep 2; continue; }
+    pacman -S --needed --noconfirm bluez bluez-utils && break; sleep 3
+  done
+  command -v bluetoothctl >/dev/null || { echo "bluez not available: stop"; exit 0; }
+  rfkill unblock bluetooth 2>/dev/null || true
+  systemctl start bluetooth || { echo "the Bluetooth service does not start: stop"; exit 0; }
+  sleep 1
+  bluetoothctl power on || { echo "adapter does not power on: stop"; exit 0; }
+  bluetoothctl pairable on; bluetoothctl discoverable-timeout 0; bluetoothctl discoverable on
+  fifo=$(mktemp -u); mkfifo "$fifo"
+  script -qfc bluetoothctl /tmp/archinstall-bt-auto.session <"$fifo" >/dev/null 2>&1 &
+  exec {fd}>"$fifo"
+  printf '%s\n' "agent NoInputNoOutput" "default-agent" "scan on" >&"$fd"
+  trap 'printf "%s\n" "scan off" quit >&'"$fd"' 2>/dev/null; rm -f '"$fifo"'; exit 0' TERM INT
+  while true; do
+    sleep 3
+    if [[ -e $BT_MANUAL ]]; then continue; fi                 # menu entry 7 is pairing by hand
+    now=$(date +%s)
+    while read -r _ mac name; do
+      [[ $mac =~ ^([0-9A-F]{2}:){5}[0-9A-F]{2}$ ]] || continue
+      info=$(bluetoothctl info "$mac" 2>/dev/null)
+      grep -qE 'Icon: input-(keyboard|mouse|gaming|tablet)' <<<"$info" || continue
+      (( now - ${last[$mac]:-0} >= 20 )) || continue          # one attempt per device every 20 s
+      if ! grep -q 'Paired: yes' <<<"$info"; then
+        echo "$(date +%T) pairing $name ($mac)"; printf 'pair %s\n' "$mac" >&"$fd"; last[$mac]=$now
+      elif ! grep -q 'Trusted: yes' <<<"$info"; then
+        echo "$(date +%T) trusting $name"; printf 'trust %s\n' "$mac" >&"$fd"
+      elif ! grep -q 'Connected: yes' <<<"$info"; then
+        echo "$(date +%T) connecting $name"; printf 'connect %s\n' "$mac" >&"$fd"; last[$mac]=$now
+      fi
+    done < <(bluetoothctl devices 2>/dev/null)
+    printf 'scan on\n' >&"$fd" 2>/dev/null || true             # scans end by themselves after a while
+  done
+}
+bt_paired_list() {   # "MAC name" of every device paired in the live system (automatically or in entry 7)
+  command -v bluetoothctl >/dev/null || return 0
+  systemctl is-active -q bluetooth || return 0
+  bluetoothctl devices Paired 2>/dev/null | awk '$1 == "Device" { $1 = ""; sub(/^ /, ""); print }'
+}
+
 BT_PAIRED=()                  # "MAC name" of the devices paired here
 bt_live() {
   command -v bluetoothctl >/dev/null || prog_wait 0 "Downloading the Bluetooth tools (bluez) into RAM" pacman -S --needed --noconfirm bluez bluez-utils
@@ -747,6 +810,7 @@ bt_session() {   # bt_session MAC NAME: one bluetoothctl session (its agent stay
 bt_note() { ui_yesno "Bluetooth" "$1" "OK" "Show log" || bt_show_log; }   # a result, with a button for the whole log
 bt_show_log() {   # everything about Bluetooth in one scrollable view: bluetoothctl session, the service's journal, devices
   local f=/tmp/archinstall-bt-view.log mac
+  while true; do
   { echo "══ Bluetooth log · $(date '+%H:%M:%S') ══"
     echo; echo "── adapter ──"; bluetoothctl show 2>/dev/null | grep -E 'Controller|Name:|Powered|Discoverable|Pairable' || echo "(no adapter / service not running)"
     echo; echo "── devices ──"
@@ -756,14 +820,20 @@ bt_show_log() {   # everything about Bluetooth in one scrollable view: bluetooth
     done < <(bluetoothctl devices 2>/dev/null)
     echo; echo "── last pairing session (bluetoothctl, $BT_LOG) ──"
     if [[ -s $BT_LOG ]]; then bt_clean | grep -vE '^\s*$|^\[bluetooth\]# *$' | tail -n 200; else echo "(no pairing attempt yet)"; fi
+    echo; echo "── automatic pairing ($BT_AUTO_LOG) ──"
+    if [[ -s $BT_AUTO_LOG ]]; then tail -n 60 "$BT_AUTO_LOG"; else echo "(not running: no adapter, or ARCH_NOBT=1)"; fi
     echo; echo "── bluetooth service (journal) ──"
     journalctl -b -u bluetooth --no-pager -o short-monotonic 2>/dev/null | tail -n 150 || true
     echo; echo "── kernel (btusb, firmware) ──"
     dmesg 2>/dev/null | grep -iE 'bluetooth|btusb|btintel|btrtl|btmtk|hci' | tail -n 60 || true
   } > "$f" 2>&1
-  ui_text "Bluetooth log (scroll; the newest lines are at the end of each part)" "$f"
+  ui_text "Bluetooth log (scroll; the newest lines are at the end of each part)" "$f" || break
+  done
 }
-bt_pair() {   # main menu entry: search, pick, pair (passkey shown), trust, connect
+bt_pair() {   # main menu entry: pauses the automatic pairing while it runs
+  touch "$BT_MANUAL"; bt_pair_manual; local rc=$?; rm -f "$BT_MANUAL"; return $rc
+}
+bt_pair_manual() {   # search, pick, pair (passkey shown), trust, connect
   local c mac name kind; local -a devs=()
   bt_live || return 0
   ui_msg "Bluetooth keyboard / mouse" "Put the keyboard or mouse into pairing mode now (usually: hold its Bluetooth / connect key until the light blinks fast).\n\nAfter OK the computer searches for 15 seconds."
@@ -821,13 +891,15 @@ bt_pair() {   # main menu entry: search, pick, pair (passkey shown), trust, conn
   bt_note "$name is paired and trusted. It is copied into the new system, and the Bluetooth service starts at boot, so it works at the login screen.\n\nNote: if this computer also runs Windows (or another system) with the same device, pairing there again replaces the keys: then pair it again in Arch (bluetoothctl, or the Bluetooth step of archpost.sh)."
 }
 bt_menu_line() {
-  local i n=""; for (( i = 1; i < ${#BT_PAIRED[@]}; i += 2 )); do n+="${n:+, }${BT_PAIRED[$i]}"; done
+  local i n="" m l
+  while read -r m l; do [[ -n $m ]] && n+="${n:+, }${l:-$m}"; done < <(bt_paired_list)
+  [[ -z $n ]] && for (( i = 1; i < ${#BT_PAIRED[@]}; i += 2 )); do n+="${n:+, }${BT_PAIRED[$i]}"; done
   echo "${n:-none paired (optional: a Bluetooth keyboard / mouse for the first login)}"
 }
 bt_copy() {   # in the install: the pairings of the live system into the new one
   local d
-  (( ${#BT_PAIRED[@]} )) || return 0
-  [[ -d /var/lib/bluetooth ]] || return 0
+  # everything paired in the live system: by hand (entry 7) or automatically
+  compgen -G '/var/lib/bluetooth/*/[0-9A-F][0-9A-F]:*' >/dev/null || return 0
   install -d -m 700 /mnt/var/lib/bluetooth
   cp -a /var/lib/bluetooth/. /mnt/var/lib/bluetooth/
   # the adapter switches itself on at boot (bluez default; set in case an older main.conf says otherwise)
@@ -1125,7 +1197,7 @@ review() {
 Host:     $HOST_NAME   TZ: $TZ_NAME   Locale: $LOCALE
 User:     $USERNAME
 Packages: $(count_on PSEL)   Services: $(count_on SSEL)   Options: $(count_on OSEL)
-Bluetooth: $( (( ${#BT_PAIRED[@]} )) && echo "$(bt_menu_line) (copied into the new system)" || echo "service $( [[ ${SSEL[bluetooth]:-off} == on ]] && echo "on at boot" || echo "off" ), nothing paired" )
+Bluetooth: $( [[ -n $(bt_paired_list) ]] || (( ${#BT_PAIRED[@]} )) && echo "$(bt_menu_line) (copied into the new system)" || echo "service $( [[ ${SSEL[bluetooth]:-off} == on ]] && echo "on at boot" || echo "off" ), nothing paired" )
 $( [[ ${OSEL[defer]} == on ]] && echo "After the first login: VMs, Docker, gaming, big GUI tools (option defer)" )
 
 $(parts_line)
@@ -1826,6 +1898,84 @@ text_touch() {   # text menus on a touchscreen: gpm turns taps into mouse clicks
   done
   echo "Touch in text menus: gpm did not accept the touchscreen ($dev); use the keyboard." | tee -a "$GUI_LOG"; sleep 3
 }
+# ── look of the graphical menus: Caelestia's style (dark, grey-teal surfaces, mint accent, large rounded corners,
+# pill buttons, Inter). zenity (GTK 4 / libadwaita, GTK 3 on old ISOs) reads these style sheets.
+GUI_FONTS=(inter-font ttf-jetbrains-mono)
+gui_theme() {
+  local css d
+  css=$(cat <<'CSS'
+/* archinstall: Caelestia-like colours (Material You, teal scheme) */
+@define-color c_bg        #141b1a;
+@define-color c_surface   #1f2927;
+@define-color c_card      #2a3533;
+@define-color c_card_hi   #34403e;
+@define-color c_fg        #dce5e2;
+@define-color c_muted     #a3b1ad;
+@define-color c_accent    #a3d4ca;
+@define-color c_on_accent #0f2420;
+@define-color c_tertiary  #c4c3ea;
+@define-color window_bg_color    @c_bg;        @define-color window_fg_color    @c_fg;
+@define-color view_bg_color      @c_surface;   @define-color view_fg_color      @c_fg;
+@define-color dialog_bg_color    @c_surface;   @define-color dialog_fg_color    @c_fg;
+@define-color card_bg_color      @c_card;      @define-color card_fg_color      @c_fg;
+@define-color popover_bg_color   @c_card;      @define-color popover_fg_color   @c_fg;
+@define-color headerbar_bg_color @c_bg;        @define-color headerbar_fg_color @c_fg;
+@define-color accent_bg_color    @c_accent;    @define-color accent_fg_color    @c_on_accent;
+@define-color accent_color       @c_accent;
+:root {   /* libadwaita 1.6+ */
+  --window-bg-color: #141b1a; --window-fg-color: #dce5e2; --view-bg-color: #1f2927; --view-fg-color: #dce5e2;
+  --dialog-bg-color: #1f2927; --dialog-fg-color: #dce5e2; --card-bg-color: #2a3533; --card-fg-color: #dce5e2;
+  --popover-bg-color: #2a3533; --headerbar-bg-color: #141b1a; --headerbar-fg-color: #dce5e2;
+  --accent-bg-color: #a3d4ca; --accent-fg-color: #0f2420; --accent-color: #a3d4ca;
+  --window-radius: 28px;
+}
+* { font-family: "Inter", "DejaVu Sans", sans-serif; }
+window, .background, dialog, messagedialog, .message-dialog, alertdialog { background-color: @c_bg; color: @c_fg; }
+window.dialog, messagedialog, .message-dialog, alertdialog > .dialog-contents, alertdialog sheet, floating-sheet > sheet {
+  background-color: @c_surface; border-radius: 28px; }
+headerbar, .titlebar { background: @c_bg; box-shadow: none; border: none; min-height: 56px; }
+headerbar .title, .title-1, .title-2, .title { font-weight: 700; font-size: 1.15em; color: @c_fg; }
+label { color: @c_fg; }
+.dim-label, .caption, .subtitle { color: @c_muted; }
+/* lists: rounded cards, mint selection */
+scrolledwindow, columnview, listview, treeview, textview, textview text, list, .view {
+  background-color: @c_surface; color: @c_fg; border-radius: 22px; }
+columnview, treeview { padding: 8px; }
+columnview > header > button, treeview > header > button { background: transparent; color: @c_muted; border: none; font-weight: 600; }
+columnview > listview > row, listview > row, treeview.view, list > row { border-radius: 16px; padding: 6px 4px; margin: 2px 0; }
+columnview > listview > row:hover, listview > row:hover, list > row:hover { background-color: @c_card; }
+columnview > listview > row:selected, listview > row:selected, treeview.view:selected, list > row:selected,
+textview text selection { background-color: @c_accent; color: @c_on_accent; }
+columnview > listview > row:selected label, listview > row:selected label { color: @c_on_accent; }
+/* buttons: pills; the main one filled with the accent */
+button { border-radius: 999px; padding: 10px 26px; min-height: 28px; background-color: @c_card; color: @c_fg;
+  border: none; box-shadow: none; font-weight: 600; }
+button:hover { background-color: @c_card_hi; }
+button.suggested-action, button.default, button:default, .response-area button:last-child, dialog .dialog-action-area button:last-child {
+  background-color: @c_accent; color: @c_on_accent; }
+button.suggested-action:hover, button.default:hover { background-color: shade(@c_accent, 1.08); }
+button.destructive-action { background-color: #f2b8b5; color: #3c0f0e; }
+/* text fields, check boxes, radio buttons, progress */
+entry, spinbutton, passwordentry, text { background-color: @c_card; color: @c_fg; border-radius: 16px; border: none;
+  min-height: 40px; padding: 0 14px; caret-color: @c_accent; }
+entry:focus-within, passwordentry:focus-within { outline: 2px solid @c_accent; outline-offset: -2px; }
+check, radio { background-color: @c_card_hi; border: none; min-width: 20px; min-height: 20px; }
+check { border-radius: 7px; }
+check:checked, radio:checked { background-color: @c_accent; color: @c_on_accent; }
+progressbar > trough { background-color: @c_card; border-radius: 999px; min-height: 12px; }
+progressbar > trough > progress { background-color: @c_accent; border-radius: 999px; min-height: 12px; }
+scrollbar slider { background-color: @c_card_hi; border-radius: 999px; min-width: 6px; }
+scrollbar slider:hover { background-color: @c_muted; }
+image.dialog-icon, .message-dialog image { color: @c_accent; -gtk-icon-size: 48px; }
+separator { background-color: @c_card; }
+CSS
+)
+  for d in gtk-4.0 gtk-3.0; do mkdir -p "$HOME/.config/$d"; printf '%s\n' "$css" > "$HOME/.config/$d/gtk.css"; done
+  printf '[Settings]\ngtk-application-prefer-dark-theme=1\ngtk-font-name=Inter 11\n' > "$HOME/.config/gtk-3.0/settings.ini"
+  cp "$HOME/.config/gtk-3.0/settings.ini" "$HOME/.config/gtk-4.0/settings.ini"
+  export ADW_DEBUG_COLOR_SCHEME=prefer-dark GTK_THEME=Adwaita:dark
+}
+
 gui_bootstrap() {
   local why="" t
   # the terminal of this process: "tty" would print /dev/tty (this copy reads from /dev/tty after the restart)
@@ -1837,7 +1987,7 @@ gui_bootstrap() {
   fi
   if [[ -n $why ]]; then echo "text menus: $why" | tee -a "$GUI_LOG"; sleep 2; return 1; fi
   live_touch && TOUCH=1
-  local -a pk=(zenity ttf-dejavu)
+  local -a pk=(zenity ttf-dejavu "${GUI_FONTS[@]}")
   if (( TOUCH )); then pk+=(labwc); else pk+=(cage); fi
   echo "Preparing the graphical menus (${pk[*]}, into RAM)$( (( TOUCH )) && echo ", touchscreen found" ) ..." | tee -a "$GUI_LOG"
   mount -o remount,size=75% /run/archiso/cowspace 2>/dev/null || true
@@ -1872,6 +2022,7 @@ save_answers() {   # in the graphical copy: everything the menus decided
 gui_session() {    # gui_session [software]: runs the graphical copy, returns the compositor's exit code
   local rc
   export XDG_RUNTIME_DIR=/run/user/0; mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+  gui_theme
   [[ ${1:-} == software ]] && export WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
   if (( TOUCH )); then
     # labwc: windows in the middle, the on-screen keyboard as a panel at the bottom (windows keep the keyboard focus);
@@ -1881,7 +2032,8 @@ gui_session() {    # gui_session [software]: runs the graphical copy, returns th
 <?xml version="1.0"?>
 <labwc_config>
   <placement><policy>center</policy></placement>
-  <windowRules><windowRule identifier="*"><action name="Maximize"/></windowRule></windowRules>
+  <theme><cornerRadius>28</cornerRadius></theme>
+  <windowRules><windowRule identifier="*" serverDecoration="no"><action name="Maximize"/></windowRule></windowRules>
 </labwc_config>
 XML
     cat > /tmp/labwc/start.sh <<START
@@ -1918,6 +2070,7 @@ if (( GUI_MENUS )); then        # this copy runs inside cage / labwc: menus only
   main_menu; save_answers; exit 0
 fi
 GUI_OK=0; gui_bootstrap && GUI_OK=1
+bt_auto_start
 prep_bg & PREP_PID=$!
 if (( GUI_OK )) && gui_menus; then
   source "$ANSWERS"; rm -f "$ANSWERS"
@@ -1925,6 +2078,7 @@ else
   text_touch || true
   main_menu
 fi
+bt_auto_stop
 run_install
 rc=$?
 if (( rc == 0 )); then
