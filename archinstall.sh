@@ -517,6 +517,12 @@ ui_msg() {   # ui_msg TITLE TEXT
   return 0
 }
 
+ui_text() {   # ui_text TITLE FILE: a scrollable text (arrows, PgUp/PgDn, or touch / wheel in windows); closing hides it
+  if (( UI_GUI )); then _zen --text-info --title="$1" --filename="$2" --width=980 --height=640 --ok-label="Hide log" --cancel-label="Hide log" --font="monospace 9"
+  else dialog --title "$1" --exit-label "Hide log" --textbox "$2" 0 0 >/dev/tty; fi
+  return 0
+}
+
 ui_input() {   # ui_input TITLE TEXT DEFAULT [BACK_LABEL]   -> prints the text
   if (( UI_GUI )); then
     _zen --entry --title="$1" --text="$(_gtxt "$2")" --entry-text="$3" --ok-label="OK" --cancel-label="${4:-Back}" --width=600
@@ -624,6 +630,8 @@ bt_live() {
   systemctl start bluetooth 2>/dev/null || { msg "The Bluetooth service does not start: no Bluetooth adapter?"; return 1; }
   sleep 1
   bluetoothctl power on >/dev/null 2>&1 || { msg "No Bluetooth adapter found (or it is switched off in the firmware settings)."; return 1; }
+  bluetoothctl pairable on >/dev/null 2>&1 || true
+  bluetoothctl discoverable on >/dev/null 2>&1 || true      # visible as "archiso" for 3 minutes
 }
 bt_wait_box() {   # a message that does not wait for OK (the keyboard being paired cannot press it); prints a PID to kill
   if (( UI_GUI )); then zenity --info --title="$1" --text="$(_gtxt "$2")" --width=600 --no-wrap >/dev/null 2>&1 & echo $!
@@ -670,27 +678,58 @@ bt_session() {   # bt_session MAC NAME: one bluetoothctl session (its agent stay
   bt_send quit; exec {fd}>&-; rm -f "$fifo"
   wait "$pid" 2>/dev/null || true
 }
+bt_note() { ui_yesno "Bluetooth" "$1" "OK" "Show log" || bt_show_log; }   # a result, with a button for the whole log
+bt_show_log() {   # everything about Bluetooth in one scrollable view: bluetoothctl session, the service's journal, devices
+  local f=/tmp/archinstall-bt-view.log mac
+  { echo "══ Bluetooth log · $(date '+%H:%M:%S') ══"
+    echo; echo "── adapter ──"; bluetoothctl show 2>/dev/null | grep -E 'Controller|Name:|Powered|Discoverable|Pairable' || echo "(no adapter / service not running)"
+    echo; echo "── devices ──"
+    while read -r _ mac _; do
+      [[ $mac =~ ^([0-9A-F]{2}:){5}[0-9A-F]{2}$ ]] || continue
+      bluetoothctl info "$mac" 2>/dev/null | grep -E '^Device|Name:|Icon:|Paired:|Bonded:|Trusted:|Connected:' | sed 's/^\s*/  /'
+    done < <(bluetoothctl devices 2>/dev/null)
+    echo; echo "── last pairing session (bluetoothctl, $BT_LOG) ──"
+    if [[ -s $BT_LOG ]]; then bt_clean | grep -vE '^\s*$|^\[bluetooth\]# *$' | tail -n 200; else echo "(no pairing attempt yet)"; fi
+    echo; echo "── bluetooth service (journal) ──"
+    journalctl -b -u bluetooth --no-pager -o short-monotonic 2>/dev/null | tail -n 150 || true
+    echo; echo "── kernel (btusb, firmware) ──"
+    dmesg 2>/dev/null | grep -iE 'bluetooth|btusb|btintel|btrtl|btmtk|hci' | tail -n 60 || true
+  } > "$f" 2>&1
+  ui_text "Bluetooth log (scroll; the newest lines are at the end of each part)" "$f"
+}
 bt_pair() {   # main menu entry: search, pick, pair (passkey shown), trust, connect
-  local c mac name; local -a devs=()
+  local c mac name kind; local -a devs=()
   bt_live || return 0
   ui_msg "Bluetooth keyboard / mouse" "Put the keyboard or mouse into pairing mode now (usually: hold its Bluetooth / connect key until the light blinks fast).\n\nAfter OK the computer searches for 15 seconds."
   while true; do
     (( UI_GUI )) || dialog --infobox "Searching for Bluetooth devices (15 s) ..." 3 50 >/dev/tty
     bluetoothctl --timeout 15 scan on >/dev/null 2>&1 || true
-    devs=()
+    devs=(); local -a other=(); local info kind st
     while read -r _ mac name; do
       [[ $mac =~ ^([0-9A-F]{2}:){5}[0-9A-F]{2}$ ]] || continue
       [[ -n $name && $name != "${mac//:/-}" ]] || continue          # unnamed devices: rarely a keyboard
-      devs+=("$mac" "$name$(bluetoothctl info "$mac" 2>/dev/null | grep -q 'Paired: yes' && echo "  (paired)")")
+      info=$(bluetoothctl info "$mac" 2>/dev/null)
+      kind=$(sed -n 's/^\s*Icon: //p' <<<"$info"); kind=${kind#input-}; kind=${kind:-device}
+      # "Connected" without "Paired" is only a short link (a phone or the scan reading the device's name), no pairing
+      st=""; grep -q 'Paired: yes' <<<"$info" && st="paired"
+      [[ -n $st ]] && grep -q 'Connected: yes' <<<"$info" && st+=", connected"
+      if [[ $kind =~ ^(keyboard|mouse|gaming|tablet)$ ]]; then devs+=("$mac" "$name  [$kind${st:+, $st}]")
+      else other+=("$mac" "$name  [$kind${st:+, $st}]"); fi
     done < <(bluetoothctl devices 2>/dev/null)
-    c=$(ui_menu "Bluetooth keyboard / mouse" "Pick the device (search again if it is missing):" "Back" "" "${devs[@]}" rescan "Search again") || return 0
+    devs+=("${other[@]}")                                         # keyboards and mice first
+    c=$(ui_menu "Bluetooth keyboard / mouse" "Pick the device (search again if it is missing):" "Back" "" "${devs[@]}" rescan "Search again" log "Show the Bluetooth log") || return 0
     [[ $c == rescan ]] && continue
+    [[ $c == log ]] && { bt_show_log; continue; }
     break
   done
   mac=$c; name=$(bluetoothctl info "$mac" 2>/dev/null | sed -n 's/^\s*Name: //p'); name=${name:-$mac}
+  kind=$(bluetoothctl info "$mac" 2>/dev/null | sed -n 's/^\s*Icon: //p')
+  if [[ -n $kind && ! $kind =~ ^input- ]]; then
+    ui_yesno "Bluetooth" "$name is a ${kind//-/ }, not a keyboard or mouse.\n\nThis entry is for an input device at the first login. A phone paired here is not needed: internet over the phone is set up in the new system (archpost.sh), and the ISO's own connection is already working.\n\nPair it anyway?" "Pair anyway" "Back" defaultno || return 0
+  fi
   bt_session "$mac" "$name"
   if ! bt_is "$mac" Paired; then
-    msg "Pairing with $name did not work.\n\nLast lines of bluetoothctl:\n$(bt_tail)\n\nPut it into pairing mode again and retry (entry 7). Full log: $BT_LOG"
+    bt_note "Pairing with $name did not work.\n\nLast lines of bluetoothctl:\n$(bt_tail)\n\nPut it into pairing mode again and retry (entry 7)."
     return 0
   fi
   if ! bt_is "$mac" Connected; then
@@ -703,18 +742,18 @@ bt_pair() {   # main menu entry: search, pick, pair (passkey shown), trust, conn
     fi
   fi
   if ! bt_is "$mac" Paired; then
-    msg "Pairing with $name did not work.\n\nLast lines of bluetoothctl:\n$(bt_tail)\n\nRetry entry 7 with the device in pairing mode. Full log: $BT_LOG"
+    bt_note "Pairing with $name did not work.\n\nLast lines of bluetoothctl:\n$(bt_tail)\n\nRetry entry 7 with the device in pairing mode."
     return 0
   fi
   if ! bt_is "$mac" Connected; then
     [[ " ${BT_PAIRED[*]} " == *" $mac "* ]] || BT_PAIRED+=("$mac" "$name")
     SSEL[bluetooth]=on
-    msg "$name is paired but not connected now. The pairing is copied into the new system anyway: press a key on it at the login screen, it may connect there.\n\nLast lines of bluetoothctl:\n$(bt_tail)\nFull log: $BT_LOG"
+    bt_note "$name is paired but not connected now. The pairing is copied into the new system anyway: press a key on it at the login screen, it may connect there.\n\nLast lines of bluetoothctl:\n$(bt_tail)"
     return 0
   fi
   [[ " ${BT_PAIRED[*]} " == *" $mac "* ]] || BT_PAIRED+=("$mac" "$name")
   SSEL[bluetooth]=on
-  msg "$name is paired and trusted. It is copied into the new system, and the Bluetooth service starts at boot, so it works at the login screen.\n\nNote: if this computer also runs Windows (or another system) with the same device, pairing there again replaces the keys: then pair it again in Arch (bluetoothctl, or the Bluetooth step of archpost.sh)."
+  bt_note "$name is paired and trusted. It is copied into the new system, and the Bluetooth service starts at boot, so it works at the login screen.\n\nNote: if this computer also runs Windows (or another system) with the same device, pairing there again replaces the keys: then pair it again in Arch (bluetoothctl, or the Bluetooth step of archpost.sh)."
 }
 bt_menu_line() {
   local i n=""; for (( i = 1; i < ${#BT_PAIRED[@]}; i += 2 )); do n+="${n:+, }${BT_PAIRED[$i]}"; done
@@ -1692,8 +1731,80 @@ run_install() {
   printf '\n%s==> ALL STAGES DONE%s\n' "$C_G" "$C_0"
 }
 
+# ── graphical menus: a minimal Wayland session in the live system's RAM, with zenity windows. The menus run in a
+# second copy of this script (--gui-menus) inside it; that copy writes the answers to $ANSWERS, this one reads them.
+# Without a touchscreen the session is cage (a kiosk: one window at a time). With a touchscreen it is labwc, which
+# can show an on-screen keyboard at the bottom of the screen (wvkbd; cage cannot show panels): like the on-screen
+# keys of a tablet's firmware menu, with arrows, Enter, Tab, Space and Esc, plus letters for the text fields.
+# Any failure (no display driver, too little RAM, SSH, download error, crash) = text menus, as before.
+GUI_LOG=/tmp/archinstall-gui.log
+TOUCH=0
+live_touch() { udevadm info --export-db 2>/dev/null | grep -q '^E: ID_INPUT_TOUCHSCREEN=1'; }
+gui_bootstrap() {
+  [[ ${ARCH_TUI:-0} == 1 ]] && return 1
+  [[ -z ${SSH_CONNECTION:-} && $(tty 2>/dev/null) == /dev/tty[0-9]* ]] || return 1     # the machine's own console
+  compgen -G '/dev/dri/card*' >/dev/null || return 1                                   # a display driver
+  (( RAM_MB >= 3584 )) || return 1                                                     # everything lands in RAM
+  live_touch && TOUCH=1
+  local -a pk=(zenity ttf-dejavu)
+  if (( TOUCH )); then pk+=(labwc wvkbd); else pk+=(cage); fi
+  echo "Preparing the graphical menus (${pk[*]}, into RAM)$( (( TOUCH )) && echo ", touchscreen: on-screen keys" ) ..."
+  mount -o remount,size=75% /run/archiso/cowspace 2>/dev/null || true
+  pacman -S --needed --noconfirm "${pk[@]}" >>"$GUI_LOG" 2>&1 || { echo "Graphical menus not available (see $GUI_LOG): text menus."; return 1; }
+  return 0
+}
+save_answers() {   # in the graphical copy: everything the menus decided
+  ( umask 077
+    declare -p PSEL SSEL OSEL BT_PAIRED MODE ARCH_GIB SHRINK_PART SHRINK_GIB SHRINK_START_B DISK HOST_NAME TZ_NAME LOCALE \
+      USERNAME USERPASS ROOTPASS PASS_OK EFI_PART ROOT_PART SHRINK_ORIG LBL startB P1 P2 2>/dev/null \
+      | sed -E 's/^declare -(-|[a-zA-Z]+) /declare -g\1 /; s/^declare -g- /declare -g /' > "$ANSWERS.tmp" )
+  mv "$ANSWERS.tmp" "$ANSWERS"
+}
+gui_session() {    # gui_session [software]: runs the graphical copy, returns the compositor's exit code
+  local rc
+  export XDG_RUNTIME_DIR=/run/user/0; mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+  [[ ${1:-} == software ]] && export WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
+  if (( TOUCH )); then
+    # labwc: windows in the middle, the on-screen keyboard as a panel at the bottom (windows keep the keyboard focus);
+    # layers: nav first (arrows, Enter, Tab, Space, Esc, Home/End), then the full keyboard for names and passwords
+    mkdir -p /tmp/labwc
+    cat > /tmp/labwc/rc.xml <<'XML'
+<?xml version="1.0"?>
+<labwc_config>
+  <placement><policy>center</policy></placement>
+  <windowRules><windowRule identifier="*"><action name="Maximize"/></windowRule></windowRules>
+</labwc_config>
+XML
+    cat > /tmp/labwc/start.sh <<START
+#!/bin/sh
+# on-screen keys (a layout this wvkbd does not know: its default layouts instead), then the menus; labwc ends with them
+{ wvkbd-mobintl -L 260 -l nav,full,special || wvkbd-mobintl -L 260; } >/dev/null 2>&1 &
+bash "$SELF" --gui-menus
+labwc --exit
+START
+    chmod +x /tmp/labwc/start.sh
+    labwc -C /tmp/labwc -s /tmp/labwc/start.sh >>"$GUI_LOG" 2>&1; rc=$?
+  else
+    cage -s -- bash "$SELF" --gui-menus >>"$GUI_LOG" 2>&1; rc=$?
+  fi
+  unset WLR_RENDERER WLR_NO_HARDWARE_CURSORS
+  return $rc
+}
+gui_menus() {      # 0 = answers are there; quitting in the windows quits the installer; 1 = use the text menus
+  rm -f "$ANSWERS" "$GUI_QUIT"
+  local mode
+  for mode in gpu software; do
+    gui_session "$mode" || true
+    [[ -f $GUI_QUIT ]] && { rm -f "$GUI_QUIT"; clear; echo "Installer quit."; exit 0; }
+    [[ -s $ANSWERS ]] && return 0
+    echo "The graphical session ended without answers ($mode rendering, see $GUI_LOG)$( [[ $mode == gpu ]] && echo "; trying software rendering" )."
+  done
+  echo "Text menus instead."; sleep 2
+  return 1
+}
+
 # ───────────────────────────────── main ───────────────────────────────────────
-if (( GUI_MENUS )); then        # this copy runs inside cage: menus only, then hand the answers over
+if (( GUI_MENUS )); then        # this copy runs inside cage / labwc: menus only, then hand the answers over
   UI_GUI=1; export GDK_BACKEND=wayland
   main_menu; save_answers; exit 0
 fi
