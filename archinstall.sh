@@ -8,7 +8,7 @@
 # Text menus only:  ARCH_TUI=1 bash archinstall.sh        Log: /tmp/archinstall.log
 # ──────────────────────────────────────────────────────────────────────────────
 set -u
-VERSION="2027-01-01 touch2"   # shown in the main menu: tells which copy is running
+VERSION="2027-01-01 touch3"   # shown in the main menu: tells which copy is running
 LOG=/tmp/archinstall.log
 SELF_URL="https://raw.githubusercontent.com/sharicov/archinstall/main/archinstall.sh"
 SELF=/tmp/archinstall.sh
@@ -1741,6 +1741,27 @@ run_install() {
 GUI_LOG=/tmp/archinstall-gui.log
 TOUCH=0
 live_touch() { udevadm info --export-db 2>/dev/null | grep -q '^E: ID_INPUT_TOUCHSCREEN=1'; }
+touch_dev() {   # the touchscreen's event device (/dev/input/eventN)
+  local d
+  for d in /sys/class/input/event*; do
+    udevadm info -q property -p "$d" 2>/dev/null | grep -q '^ID_INPUT_TOUCHSCREEN=1' && { echo "/dev/input/${d##*/}"; return 0; }
+  done
+  return 1
+}
+text_touch() {   # text menus on a touchscreen: gpm turns taps into mouse clicks, which dialog understands
+  # (select a line, press a button). Best effort: nothing changes if it does not work.
+  local dev t
+  live_touch || return 0
+  dev=$(touch_dev) || return 0
+  command -v gpm >/dev/null || pacman -S --needed --noconfirm gpm >>"$GUI_LOG" 2>&1 || { echo "Touch in text menus: gpm could not be downloaded." | tee -a "$GUI_LOG"; return 0; }
+  pkill -x gpm 2>/dev/null; sleep 0.5
+  for t in "evdev -o type=touchscreen" "evdev -o type=absolute" "evdev"; do
+    gpm -m "$dev" -t $t >>"$GUI_LOG" 2>&1 && sleep 1 && pgrep -x gpm >/dev/null && {
+      echo "Touch in text menus: taps act as mouse clicks (gpm -t $t on $dev). Tap a line to select it, tap a button to press it." | tee -a "$GUI_LOG"
+      sleep 3; return 0; }
+  done
+  echo "Touch in text menus: gpm did not accept the touchscreen ($dev); use the keyboard." | tee -a "$GUI_LOG"; sleep 3
+}
 gui_bootstrap() {
   local why="" t
   # the terminal of this process: "tty" would print /dev/tty (this copy reads from /dev/tty after the restart)
@@ -1833,6 +1854,7 @@ prep_bg & PREP_PID=$!
 if (( GUI_OK )) && gui_menus; then
   source "$ANSWERS"; rm -f "$ANSWERS"
 else
+  text_touch || true
   main_menu
 fi
 run_install
