@@ -629,8 +629,49 @@ bt_wait_box() {   # a message that does not wait for OK (the keyboard being pair
   if (( UI_GUI )); then zenity --info --title="$1" --text="$(_gtxt "$2")" --width=600 --no-wrap >/dev/null 2>&1 & echo $!
   else dialog --colors --title "$1" --infobox "$2" 0 0 >/dev/tty; echo 0; fi
 }
+BT_LOG=/tmp/archinstall-bt.log
+bt_is()   { bluetoothctl info "$1" 2>/dev/null | grep -q "^\s*$2: yes"; }       # bt_is MAC Paired|Trusted|Connected
+bt_clean() { sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/\r//g; s/\x01|\x02//g' "$BT_LOG" 2>/dev/null; }
+bt_tail() { bt_clean | grep -vE '^\s*$|^\[bluetooth\]# *$' | grep -iE 'pair|connect|fail|error|passkey|trust|authent|not available|refused|timeout|br-connection' | tail -n 6; }
+bt_wait() {   # bt_wait SECONDS REGEX: until the log shows REGEX (0) or the time is up (1)
+  local i; for (( i = 0; i < $1 * 2; i++ )); do bt_clean | grep -qE "$2" && return 0; sleep 0.5; done; return 1
+}
+bt_session() {   # bt_session MAC NAME: one bluetoothctl session (its agent stays registered from pairing to connecting),
+  # on a pseudo terminal so its output reaches the log at once (into a plain file it is buffered until it exits,
+  # and the passkey a keyboard needs would only appear after the pairing had timed out)
+  local mac=$1 name=$2 fifo fd pid pk box=0 said=""
+  fifo=$(mktemp -u); mkfifo "$fifo"; : > "$BT_LOG"
+  script -qfc bluetoothctl "$BT_LOG" <"$fifo" >/dev/null 2>&1 & pid=$!
+  exec {fd}>"$fifo"
+  bt_send() { printf '%s\n' "$1" >&"$fd"; sleep 0.3; }
+  bt_send "agent KeyboardDisplay"; bt_send "default-agent"
+  if ! bt_is "$mac" Paired; then
+    bt_send "pair $mac"
+    # a keyboard shows a passkey to type on it; some devices ask to confirm a number; others just pair
+    if bt_wait 20 'Passkey: ?[0-9]{6}|Confirm passkey|Pairing successful|Failed to pair|AuthenticationFailed|not available'; then
+      pk=$(bt_clean | grep -oE 'Passkey:? ?[0-9]{6}' | grep -oE '[0-9]{6}' | tail -n1)
+      if bt_clean | grep -q 'Confirm passkey'; then bt_send yes; said="confirmed the number $pk"; fi
+      if [[ -n $pk && -z $said ]]; then
+        box=$(bt_wait_box "Bluetooth pairing" "On the Bluetooth keyboard $name, type\n\n        $pk\n\nand press Enter (on that keyboard). Waiting up to a minute ...")
+      else
+        box=$(bt_wait_box "Bluetooth pairing" "Pairing with $name ...")
+      fi
+      bt_wait 60 'Pairing successful|Failed to pair|AuthenticationFailed|AuthenticationCanceled|AuthenticationTimeout' || true
+      (( box > 0 )) && kill "$box" 2>/dev/null
+    fi
+  fi
+  if bt_is "$mac" Paired; then
+    bt_send "trust $mac"                                   # trusted: it reconnects by itself at every boot
+    bt_is "$mac" Connected || { bt_send "connect $mac"; bt_wait 20 'Connection successful|Failed to connect|br-connection' || true; }
+    # a connection request from the device itself may need an answer
+    bt_clean | grep -qE 'Authorize service.*\(yes/no\)' && bt_send yes
+    sleep 2
+  fi
+  bt_send quit; exec {fd}>&-; rm -f "$fifo"
+  wait "$pid" 2>/dev/null || true
+}
 bt_pair() {   # main menu entry: search, pick, pair (passkey shown), trust, connect
-  local c mac name log pid box=0 i pk; local -a devs=()
+  local c mac name; local -a devs=()
   bt_live || return 0
   ui_msg "Bluetooth keyboard / mouse" "Put the keyboard or mouse into pairing mode now (usually: hold its Bluetooth / connect key until the light blinks fast).\n\nAfter OK the computer searches for 15 seconds."
   while true; do
@@ -646,29 +687,31 @@ bt_pair() {   # main menu entry: search, pick, pair (passkey shown), trust, conn
     [[ $c == rescan ]] && continue
     break
   done
-  mac=$c; name=$(bluetoothctl info "$mac" 2>/dev/null | sed -n 's/^\s*Name: //p')
-  if ! bluetoothctl info "$mac" 2>/dev/null | grep -q 'Paired: yes'; then
-    log=$(mktemp)
-    timeout 60 bluetoothctl --agent KeyboardDisplay pair "$mac" >"$log" 2>&1 & pid=$!
-    for i in $(seq 1 20); do                                   # a keyboard usually asks for a passkey within seconds
-      pk=$(grep -oE 'Passkey: ?[0-9]{6}' "$log" | grep -oE '[0-9]{6}' | tail -n1)
-      [[ -n $pk ]] && break; kill -0 "$pid" 2>/dev/null || break; sleep 0.5
-    done
-    if [[ -n $pk ]]; then
-      box=$(bt_wait_box "Bluetooth pairing" "On the Bluetooth keyboard $name, type\n\n        $pk\n\nand press Enter (on that keyboard). Waiting up to a minute ...")
-    else
-      box=$(bt_wait_box "Bluetooth pairing" "Pairing with $name ... (accept on the device if it asks)")
-    fi
-    wait "$pid" 2>/dev/null || true
-    (( box > 0 )) && kill "$box" 2>/dev/null
-    if ! bluetoothctl info "$mac" 2>/dev/null | grep -q 'Paired: yes'; then
-      msg "Pairing with $name did not work.\n\n$(grep -iE 'fail|error|not available' "$log" | tail -n3)\n\nPut it into pairing mode again and retry (entry 7)."
-      rm -f "$log"; return 0
-    fi
-    rm -f "$log"
+  mac=$c; name=$(bluetoothctl info "$mac" 2>/dev/null | sed -n 's/^\s*Name: //p'); name=${name:-$mac}
+  bt_session "$mac" "$name"
+  if ! bt_is "$mac" Paired; then
+    msg "Pairing with $name did not work.\n\nLast lines of bluetoothctl:\n$(bt_tail)\n\nPut it into pairing mode again and retry (entry 7). Full log: $BT_LOG"
+    return 0
   fi
-  bluetoothctl trust "$mac" >/dev/null 2>&1 || true            # trusted: it reconnects by itself at every boot
-  bluetoothctl connect "$mac" >/dev/null 2>&1 || true
+  if ! bt_is "$mac" Connected; then
+    # usually stale keys: the device forgot this computer (or paired with another system since) and refuses them
+    if ui_yesno "Bluetooth" "$name is paired, but it did not connect.\n\nLast lines of bluetoothctl:\n$(bt_tail)\n\nForget it and pair again? (Put it into pairing mode first.)" "Pair again" "Keep it"; then
+      bluetoothctl remove "$mac" >/dev/null 2>&1 || true
+      bt_wait_box "Bluetooth" "Searching for $name (10 s) ..." >/dev/null
+      bluetoothctl --timeout 10 scan on >/dev/null 2>&1 || true
+      bt_session "$mac" "$name"
+    fi
+  fi
+  if ! bt_is "$mac" Paired; then
+    msg "Pairing with $name did not work.\n\nLast lines of bluetoothctl:\n$(bt_tail)\n\nRetry entry 7 with the device in pairing mode. Full log: $BT_LOG"
+    return 0
+  fi
+  if ! bt_is "$mac" Connected; then
+    [[ " ${BT_PAIRED[*]} " == *" $mac "* ]] || BT_PAIRED+=("$mac" "$name")
+    SSEL[bluetooth]=on
+    msg "$name is paired but not connected now. The pairing is copied into the new system anyway: press a key on it at the login screen, it may connect there.\n\nLast lines of bluetoothctl:\n$(bt_tail)\nFull log: $BT_LOG"
+    return 0
+  fi
   [[ " ${BT_PAIRED[*]} " == *" $mac "* ]] || BT_PAIRED+=("$mac" "$name")
   SSEL[bluetooth]=on
   msg "$name is paired and trusted. It is copied into the new system, and the Bluetooth service starts at boot, so it works at the login screen.\n\nNote: if this computer also runs Windows (or another system) with the same device, pairing there again replaces the keys: then pair it again in Arch (bluetoothctl, or the Bluetooth step of archpost.sh)."
