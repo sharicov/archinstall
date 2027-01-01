@@ -8,7 +8,7 @@
 # Text menus only:  ARCH_TUI=1 bash archinstall.sh        Log: /tmp/archinstall.log
 # ──────────────────────────────────────────────────────────────────────────────
 set -u
-VERSION="2027-01-01 install-button"   # shown in the main menu: tells which copy is running
+VERSION="2027-01-01 wifi-copy"   # shown in the main menu: tells which copy is running
 LOG=/tmp/archinstall.log
 SELF_URL="https://raw.githubusercontent.com/sharicov/archinstall/main/archinstall.sh"
 SELF=/tmp/archinstall.sh
@@ -314,7 +314,19 @@ live_disks() {
 }
 LIVE_DISKS=" $(live_disks 2>/dev/null | grep -v '^/dev/$' | sort -u | tr '\n' ' ')"
 MODE="" ARCH_GIB=0 SHRINK_PART="" SHRINK_GIB=0 SHRINK_START_B=0
-DISK="" HOST_NAME="archvm" TZ_NAME="UTC" LOCALE="en_US.UTF-8"
+# default hostname: the machine's model (e.g. "hp-spectre-x2"), "archvm" in VMs or without a model name
+host_default() {
+  local m v
+  m=$(cat /sys/class/dmi/id/product_name 2>/dev/null); v=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null)
+  case "${v,,} ${m,,}" in *qemu*|*virtualbox*|*vmware*|*kvm*|*bochs*|*"virtual machine"*|" ") echo archvm; return ;; esac
+  v=${v%% *}; v=${v%,}
+  [[ -z $v || ${m,,} == *"${v,,}"* ]] || m="$v $m"           # vendor first, unless the model already names it
+  m=$(tr 'A-Z' 'a-z' <<<"$m" | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g')
+  (( ${#m} > 30 )) && { m=${m:0:30}; m=${m%-*}; }            # at most 30 characters, cut at a word
+  echo "${m:-archvm}"
+}
+HOST_SET=0      # 1 = the hostname was chosen in entry 2 (otherwise Review asks for it once)
+DISK="" HOST_NAME=$(host_default) TZ_NAME="UTC" LOCALE="en_US.UTF-8"
 USERNAME="" USERPASS="" ROOTPASS="" PASS_OK=0
 EFI_PART="" ROOT_PART="" SHRINK_ORIG="" LBL="" startB=0 P1="" P2="" SHRINK_START_B=0
 CH="arch-chroot /mnt"
@@ -1119,7 +1131,7 @@ edit_system() {
     [[ $h =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,62})$ ]] || err+="Invalid hostname (letters, digits, -).\n"
     [[ -f /usr/share/zoneinfo/$t && $t != *..* ]] || err+="Unknown timezone (use Region/City, e.g. Europe/Berlin).\n"
     grep -q "^#\?${l//./\\.} UTF-8" /etc/locale.gen || err+="Unknown locale (e.g. en_US.UTF-8).\n"
-    [[ -z $err ]] && { HOST_NAME=$h TZ_NAME=$t LOCALE=$l; return 0; }
+    [[ -z $err ]] && { HOST_NAME=$h TZ_NAME=$t LOCALE=$l HOST_SET=1; return 0; }
     msg "$err"; stage=1
   done
 }
@@ -1196,6 +1208,15 @@ review() {
     local k aur=""
     for k in "${!PSEL[@]}"; do [[ ${PSEL[$k]} == on ]] && ! pacman -Si "$k" &>/dev/null && aur+=" $k"; done
     [[ -z $aur ]] || { OSEL[yay]=on; msg "These packages come from the AUR, so the yay option was switched on:\n$aur"; }
+  fi
+  if (( ! HOST_SET )); then   # optional: the suggestion stays with OK or Keep
+    local h
+    while true; do
+      h=$(ui_input "Hostname (optional)" "The name of this computer on the network. Keep the suggestion or type another one (letters, digits, -):" "$HOST_NAME" "Keep") || h=$HOST_NAME
+      [[ $h =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,62})$ ]] && break
+      msg "Invalid hostname (letters, digits, -)."
+    done
+    HOST_NAME=$h HOST_SET=1
   fi
   local space; pkgdb_prep; space=$(space_lines "$(install_mb $(psel_on))") || true
   ui_yesno "Summary" "Target:   $(disk_plan)
@@ -1596,6 +1617,8 @@ st_config() {
 
   if [[ ${OSEL[multilib]} == on ]]; then
     sed -i '/^#\[multilib\]/,/^#Include/ s/^#//' /mnt/etc/pacman.conf
+    # its package list: without it every later pacman call fails with "could not find database"
+    $CH pacman -Sy --noconfirm
   fi
   # no *-debug split packages: they pin exact versions and block later AUR package swaps
   sed -i -E '/^OPTIONS=/ s/(^|[ (])!?debug/\1!debug/' /mnt/etc/makepkg.conf
@@ -1673,6 +1696,7 @@ deferred_list() {   # chosen packages that archpost.sh installs after the first 
 st_packages() {
   local k; local -a pk=()
   mount_target
+  $CH pacman -Sy --noconfirm        # package lists of every enabled repo (also when an earlier stage was skipped)
   for k in "${!PSEL[@]}"; do
     [[ ${PSEL[$k]} == on ]] || continue
     if [[ ${OSEL[defer]} == on && " ${DEFER_PKGS//$'\n'/ } " == *" $k "* ]]; then continue; fi   # after the first login
@@ -1691,11 +1715,31 @@ st_packages() {
   fi
 
   if (( ${#pk[@]} )); then
-    echo "Installing ${#pk[@]} packages (unattended)"
-    if [[ ${OSEL[yay]} == on ]]; then
-      $CH runuser -l "$USERNAME" -c "yay -S --needed --noconfirm --answerdiff None --answerclean None --answeredit None --answerupgrade None --removemake ${pk[*]}"
-    else
-      $CH pacman -S --needed --noconfirm "${pk[@]}"
+    # repo packages with pacman, AUR packages with yay, separately: one failing package (an AUR build, a package
+    # that left the repos) must not take the others along, as a single transaction would (no login screen, no
+    # Hyprland). When the batch fails, each package is tried alone; only the essential ones fail the stage.
+    local -a repo=() aur=() failed=() need=(greetd greetd-tuigreet hyprland kitty)
+    for k in "${pk[@]}"; do if $CH pacman -Si "$k" &>/dev/null; then repo+=("$k"); else aur+=("$k"); fi; done
+    echo "Installing ${#repo[@]} packages from the repositories (unattended)"
+    if ! $CH pacman -S --needed --noconfirm "${repo[@]}"; then
+      echo "   the batch failed: one package at a time"
+      for k in "${repo[@]}"; do $CH pacman -S --needed --noconfirm "$k" >/dev/null 2>&1 || failed+=("$k"); done
+    fi
+    if (( ${#aur[@]} )); then
+      if [[ ${OSEL[yay]} == on ]]; then
+        echo "Building ${#aur[@]} AUR packages: ${aur[*]}"
+        for k in "${aur[@]}"; do
+          $CH runuser -l "$USERNAME" -c "yay -S --needed --noconfirm --answerdiff None --answerclean None --answeredit None --answerupgrade None --removemake $k" || failed+=("$k")
+        done
+      else
+        failed+=("${aur[@]}"); echo "   not in the repositories and the yay option is off: ${aur[*]}"
+      fi
+    fi
+    if (( ${#failed[@]} )); then
+      echo "${C_Y}Packages that did not install: ${failed[*]}  (archpost.sh or yay can add them later)${C_0}"
+      for k in "${need[@]}"; do
+        [[ " ${failed[*]} " == *" $k "* && ${PSEL[$k]:-off} == on ]] && { echo "Essential package missing: $k"; exit 1; }
+      done
     fi
   fi
 
@@ -1730,6 +1774,7 @@ st_post() {
   local g
   mount_target
   if [[ ${OSEL[greetcfg]} == on && ${PSEL[greetd]:-off} == on ]]; then
+    mkdir -p /mnt/etc/greetd
     cat > /mnt/etc/greetd/config.toml <<EOF
 [terminal]
 vt = 1
@@ -1786,10 +1831,40 @@ WRAP
   fi
 }
 
+wifi_copy() {   # in the install: the Wi-Fi networks the live system joined (iwd) into the new one, for iwd and as
+  # NetworkManager profiles (they work with both Wi-Fi backends), so the first boot is online without typing again
+  local f name ssid psk hex hidden out safe n=0
+  compgen -G '/var/lib/iwd/*.psk' >/dev/null || compgen -G '/var/lib/iwd/*.open' >/dev/null || return 0
+  install -d -m 700 /mnt/var/lib/iwd /mnt/etc/NetworkManager/system-connections
+  for f in /var/lib/iwd/*.psk /var/lib/iwd/*.open; do
+    [[ -f $f ]] || continue
+    cp -a "$f" /mnt/var/lib/iwd/
+    name=$(basename "$f"); ssid=${name%.*}
+    if [[ $ssid == =* ]]; then                               # iwd writes names with special characters as =hex
+      hex=${ssid#=}; ssid=$(printf "$(sed 's/../\\x&/g' <<<"$hex")")
+    fi
+    psk=$(sed -n 's/^Passphrase=//p' "$f" | head -n1)
+    [[ -z $psk ]] && psk=$(sed -n 's/^PreSharedKey=//p' "$f" | head -n1)     # 64 hex digits: NetworkManager takes it too
+    hidden=false; grep -q '^Hidden=true' "$f" && hidden=true
+    safe=$(tr -c 'A-Za-z0-9._-' '_' <<<"$ssid" | sed 's/_*$//')
+    out=/mnt/etc/NetworkManager/system-connections/${safe:-wifi}.nmconnection
+    {
+      printf '[connection]\nid=%s\nuuid=%s\ntype=wifi\nautoconnect=true\n\n' "$ssid" "$(cat /proc/sys/kernel/random/uuid)"
+      printf '[wifi]\nmode=infrastructure\nssid=%s\nhidden=%s\n\n' "$ssid" "$hidden"
+      [[ $name == *.psk && -n $psk ]] && printf '[wifi-security]\nkey-mgmt=wpa-psk\npsk=%s\n\n' "$psk"
+      printf '[ipv4]\nmethod=auto\n\n[ipv6]\nmethod=auto\n'
+    } > "$out"
+    chmod 600 "$out"; n=$((n + 1))
+    echo "   Wi-Fi network copied into the new system: $ssid"
+  done
+  (( n )) || true
+}
+
 st_services() {
   local u unit f d
   mount_target
   bt_copy
+  wifi_copy
   [[ ${OSEL[aihelper]:-off} == on ]] && SSEL[ollama]=on     # the AI helper needs the Ollama server
   for u in "${!SSEL[@]}"; do
     [[ ${SSEL[$u]} == on ]] || continue
@@ -1830,12 +1905,44 @@ if [[ $- == *i* && -n ${WAYLAND_DISPLAY:-} && -e ~/.local/state/archpost.pending
 fi
 HOOK
     fi
+    # a text-console login (greetd did not start, or it was left): start the desktop with the post-install from
+    # there; if the desktop does not come up, the post-install runs right in the console
+    if ! grep -q archpost-autostart "$home/.bash_profile" 2>/dev/null; then
+      cat >> "$home/.bash_profile" <<'HOOK'
+
+# archpost-autostart: a login on a text console before the post-install ran starts the desktop with it
+[[ -f ~/.bashrc ]] && . ~/.bashrc
+if [[ -z ${WAYLAND_DISPLAY:-} && $(tty) == /dev/tty[1-6] && -e ~/.local/state/archpost.pending && -f ~/archpost.sh ]]; then
+  /usr/local/bin/archpost-firstlogin
+fi
+HOOK
+    fi
     cat > "$home/.config/fish/conf.d/archpost-autostart.fish" <<'HOOK'
-# archpost-autostart: first terminal in the desktop session starts the post-install (marker removed when done)
-if status is-interactive; and set -q WAYLAND_DISPLAY; and test -e ~/.local/state/archpost.pending; and test -f ~/archpost.sh
-    bash ~/archpost.sh --firstrun
+# archpost-autostart: first terminal in the desktop session starts the post-install (marker removed when done);
+# a login on a text console starts the desktop with it
+if status is-interactive; and test -e ~/.local/state/archpost.pending; and test -f ~/archpost.sh
+    if set -q WAYLAND_DISPLAY
+        bash ~/archpost.sh --firstrun
+    else if status is-login; and string match -qr '^/dev/tty[1-6]$' (tty)
+        /usr/local/bin/archpost-firstlogin
+    end
 end
 HOOK
+    cat > /mnt/usr/local/bin/archpost-firstlogin <<'FIRST'
+#!/bin/bash
+# archpost-firstlogin: from a text console, start Hyprland with the post-install terminal (archpost-session);
+# when Hyprland does not start (it ends within 20 s), run the post-install here in the console instead
+echo "First login: starting the desktop with the post-install (archpost.sh) ..."
+t0=$SECONDS
+bash /usr/local/bin/archpost-session
+if (( SECONDS - t0 < 20 )) && [[ -e $HOME/.local/state/archpost.pending ]]; then
+  echo
+  echo "The desktop did not start (see above; log: ~/.local/share/hyprland/hyprland.log)."
+  echo "Running the post-install here in the console instead."
+  bash ~/archpost.sh --firstrun
+fi
+FIRST
+    chmod 755 /mnt/usr/local/bin/archpost-firstlogin
     # hand the choices over: archpost.sh enables the chosen services and pre-selects its steps from this file
     {
       for k in "${!SSEL[@]}"; do [[ ${SSEL[$k]} == on ]] && echo "svc=$k"; done
@@ -1843,7 +1950,7 @@ HOOK
       for k in "${!OSEL[@]}"; do [[ ${OSEL[$k]} == on ]] && echo "opt=$k"; done
       deferred_list | sed 's/^/defer=/' 
     } | sort > "$home/.local/state/archinstall.choices"
-    $CH chown -R "$USERNAME:$USERNAME" "/home/$USERNAME/.local" "/home/$USERNAME/.config" "/home/$USERNAME/.bashrc"
+    $CH chown -R "$USERNAME:$USERNAME" "/home/$USERNAME/.local" "/home/$USERNAME/.config" "/home/$USERNAME/.bashrc" "/home/$USERNAME/.bash_profile"
   else
     echo "archpost.sh is missing (/tmp/archpost.sh). Put it there, then retry this stage."
     exit 1
