@@ -756,7 +756,11 @@ MC_CONFIG_REPO=https://github.com/sharicov/mc_config         # Midnight Commande
 # (regex, case-insensitive) the answer is sent ('' = just Enter). Prompts that match nothing are left to you:
 # type your answer in the same window. Patterns are checked in the order the text appears.
 CAELESTIA_RULES=(
+  '(which|choose|select|pick|prefer)[^\n]{0,40}(aur|helper)|yay[^\n]{0,30}paru|paru[^\n]{0,30}yay'  '@pick:paru'  # AUR helper: paru
   'press enter|enter to continue'  ''     # first prompt
+  'proceed to review\?'            ''     # paru (if SkipReview is not set): yes, the pager is closed below
+  "paging with less"               '@raw:q'   # paru shows the PKGBUILDs in less: q closes it (no Enter after it)
+  'accept changes\?'               ''     # paru after the review: yes
   'back up the config'             'n'    # Back up the config directory? [Y/n]
   'components to enable'           ''
   'clean ?build'                   ''     # Package(s) to cleanBuild?
@@ -765,6 +769,11 @@ CAELESTIA_RULES=(
   'import\?'                       'y'    # PGP keys
   'remove caelestia-shell-plugins-git\?'  'y'   # repo caelestia-shell replaces the plugins build; the plugins step puts it back
   'proceed with installation'      ''     # asked twice (or more): Enter every time
+  # provider questions of caelestia's own package installs: the builds this setup uses (the earliest match wins,
+  # so these come before the general "take the default" rule below)
+  'providers available for caelestia-shell:'  '@pick:caelestia-shell-plugins-git'   # the build with plugin support
+  'providers available for caelestia-cli:'    '@pick:caelestia-cli-git'             # the git channel CLI
+  'providers available for quickshell:'       '@pick:quickshell-git'                # what caelestia-shell-git builds against
   'enter a number \(default=[0-9]+\)'  ''  # "There are 2 providers available for cargo: 1) rust 2) rustup": the default
   'enter a selection \(default=all\)'  ''  # a group ("members in group ..."): all of it
 )
@@ -3258,9 +3267,35 @@ buf = ""
 watch_stdin = tty_in
 idle = 0
 last_note = 0.0
+pending = None    # (word, buffer position, time): a "@pick:" answer waits until the menu has finished drawing
+
+def pick(word, text):
+    """The keys that choose WORD in the menu printed in TEXT: its number, arrow keys in a list, or the word."""
+    m = re.search(r'(\d+)\s*[\)\].:-]?\s*' + re.escape(word) + r'(?![\w-])', text, re.I)
+    if m:
+        return m.group(1) + "\r"
+    if re.search(r'enter a number', text, re.I):
+        return "\r"                      # the word is not among the numbers: the default
+    lines = [l for l in text.splitlines() if l.strip()]
+    opts = [i for i, l in enumerate(lines) if re.search(r'\b(yay|paru|' + re.escape(word) + r')\b', l, re.I)]
+    sel = [i for i in opts if re.match(r'\s*([>❯›»●◉*]|\(\*\)|\[x\])', lines[i], re.I)]
+    tgt = [i for i in opts if re.search(r'\b' + re.escape(word) + r'\b', lines[i], re.I)]
+    if sel and tgt and len(opts) > 1:
+        d = opts.index(tgt[-1]) - opts.index(sel[-1])
+        return ("\x1b[B" if d > 0 else "\x1b[A") * abs(d) + "\r"
+    return word + "\r"
+
 try:
     while True:
-        r, _, _ = select.select([fd] + ([0] if watch_stdin else []), [], [], 5)
+        r, _, _ = select.select([fd] + ([0] if watch_stdin else []), [], [], 0.5 if pending else 5)
+        if not r and pending and time.time() - pending[2] >= 0.5:
+            keys = pick(pending[0], buf[pending[1]:])
+            os.write(fd, keys.encode())
+            buf = ""
+            pending = None
+            continue
+        if not r and pending:
+            continue
         if not r:
             # nothing for a while and the output ends like a question: tell the desktop that the installer waits for you
             idle += 5
@@ -3278,6 +3313,9 @@ try:
                 break
             os.write(1, data)
             buf = (buf + ansi.sub("", data.decode(errors="ignore")))[-4000:]
+            if pending:
+                pending = (pending[0], pending[1], time.time())
+                continue
             while True:
                 best = None
                 for rx, ans in rules:
@@ -3285,6 +3323,14 @@ try:
                     if m and (best is None or m.start() < best[0].start()):
                         best = (m, ans)
                 if not best:
+                    break
+                if best[1].startswith("@raw:"):       # keys as they are, no Enter
+                    time.sleep(0.5)                     # let the pager start
+                    os.write(fd, best[1][5:].encode())
+                    buf = buf[best[0].end():]
+                    continue
+                if best[1].startswith("@pick:"):
+                    pending = (best[1][6:], best[0].start(), time.time())
                     break
                 os.write(fd, (best[1] + "\r").encode())
                 buf = buf[best[0].end():]
@@ -3305,8 +3351,17 @@ PYEOF
   python3 -c "$PY" "${CAELESTIA_RULES[@]}"
 }
 
+paru_noreview() {   # paru (caelestia's AUR helper) would stop at "Proceed to review?" and open every PKGBUILD in less
+  local f=$HOME/.config/paru/paru.conf
+  mkdir -p "${f%/*}"
+  [[ -s $f ]] || printf '[options]\n' > "$f"
+  grep -q '^\s*SkipReview' "$f" && return 0
+  if grep -q '^\[options\]' "$f"; then sed -i '/^\[options\]/a SkipReview' "$f"; else printf '\n[options]\nSkipReview\n' >> "$f"; fi
+  echo "   paru: PKGBUILD review switched off (SkipReview in $f)"
+}
 step_caelestia() {
   [[ -n ${WAYLAND_DISPLAY:-} ]] || { echo "Run this from a terminal inside the Hyprland session."; exit 1; }
+  paru_noreview
   # keep caelestia-cli-git when it is installed (installing the stable one would replace it)
   [[ -n $(cael_cli_pkg) ]] || yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" caelestia-cli
   if [[ $WRITE_HYPR == 1 ]]; then
