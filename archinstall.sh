@@ -8,7 +8,7 @@
 # Text menus only:  ARCH_TUI=1 bash archinstall.sh        Log: /tmp/archinstall.log
 # ──────────────────────────────────────────────────────────────────────────────
 set -u
-VERSION="2027-01-01 touch+btlog"   # shown in the main menu: tells which copy is running
+VERSION="2027-01-01 touch2"   # shown in the main menu: tells which copy is running
 LOG=/tmp/archinstall.log
 SELF_URL="https://raw.githubusercontent.com/sharicov/archinstall/main/archinstall.sh"
 SELF=/tmp/archinstall.sh
@@ -1753,10 +1753,24 @@ gui_bootstrap() {
   if [[ -n $why ]]; then echo "text menus: $why" | tee -a "$GUI_LOG"; sleep 2; return 1; fi
   live_touch && TOUCH=1
   local -a pk=(zenity ttf-dejavu)
-  if (( TOUCH )); then pk+=(labwc wvkbd); else pk+=(cage); fi
-  echo "Preparing the graphical menus (${pk[*]}, into RAM)$( (( TOUCH )) && echo ", touchscreen found: on-screen keys" ) ..." | tee -a "$GUI_LOG"
+  if (( TOUCH )); then pk+=(labwc); else pk+=(cage); fi
+  echo "Preparing the graphical menus (${pk[*]}, into RAM)$( (( TOUCH )) && echo ", touchscreen found" ) ..." | tee -a "$GUI_LOG"
   mount -o remount,size=75% /run/archiso/cowspace 2>/dev/null || true
-  pacman -S --needed --noconfirm "${pk[@]}" >>"$GUI_LOG" 2>&1 || { echo "Graphical menus not available (package download failed, see $GUI_LOG): text menus."; sleep 3; return 1; }
+  # the keyring step above refreshed the package lists; if it could not, refresh them here
+  compgen -G '/var/lib/pacman/sync/extra.db' >/dev/null || pacman -Sy >>"$GUI_LOG" 2>&1 || true
+  if ! pacman -S --needed --noconfirm "${pk[@]}" >>"$GUI_LOG" 2>&1; then
+    echo "Graphical menus not available, the download failed:"; grep -E '^error|target not found|not enough|failed' "$GUI_LOG" | tail -n 4 | sed 's/^/   /'
+    echo "Text menus instead (log: $GUI_LOG)."; sleep 8; return 1
+  fi
+  # on-screen keys: optional. Without them the windows still work by touch (tap rows, buttons, check boxes);
+  # only typing (names, passwords) then needs the keyboard
+  if (( TOUCH )); then
+    if pacman -Si wvkbd &>/dev/null && pacman -S --needed --noconfirm wvkbd >>"$GUI_LOG" 2>&1; then
+      echo "On-screen keys: wvkbd." | tee -a "$GUI_LOG"
+    else
+      echo "On-screen keys not available (wvkbd is not in the repositories of this ISO): tap the windows; typing needs the keyboard." | tee -a "$GUI_LOG"; sleep 4
+    fi
+  fi
   return 0
 }
 save_answers() {   # in the graphical copy: everything the menus decided
@@ -1784,7 +1798,7 @@ XML
     cat > /tmp/labwc/start.sh <<START
 #!/bin/sh
 # on-screen keys (a layout this wvkbd does not know: its default layouts instead), then the menus; labwc ends with them
-{ wvkbd-mobintl -L 260 -l nav,full,special || wvkbd-mobintl -L 260; } >/dev/null 2>&1 &
+command -v wvkbd-mobintl >/dev/null && { wvkbd-mobintl -L 260 -l nav,full,special || wvkbd-mobintl -L 260; } >/dev/null 2>&1 &
 bash "$SELF" --gui-menus
 labwc --exit
 START

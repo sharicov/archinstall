@@ -481,11 +481,94 @@ ui_menu() {
   printf '%s\n' "$out"
 }
 
+# Size-aware check list: UI_SIZEFN=FUNC (FUNC TAG prints the tag's approximate disk space in MB, -1 = unknown) switches
+# ui_check to this version. A check list cannot update text while you tick, so here every tick redraws the list:
+# ENTER (or → in text menus, double-click in windows) ticks / unticks the highlighted line, and the totals above the
+# list follow. Text menus: the first line ">> Next" goes on, ← = Back. Windows: a Next button. UI_SUMFN=FUNC (FUNC MENU_MB "TICKED TAGS") prints the total lines and returns 1 when the space is not
+# enough; Next then asks whether to go on anyway.
+fmt_mb() {   # 850 MB / 4.4 GB / ? (unknown)
+  local m=${1:-0}
+  if (( m < 0 )); then echo "?"
+  elif (( m < 1024 )); then echo "$m MB"
+  else awk -v m="$m" 'BEGIN{printf "%.1f GB", m/1024}'; fi
+}
+_ui_sum_plain() { echo "Selected here: about $(fmt_mb "$1")"; }
+_ui_check_sized() {
+  local title=$1 text=$2 back=$3 i k d out rc cur="" ticked sum status short; shift 3
+  local -a tags=() items=() states=() sz=() hs=()
+  while (($#)); do tags+=("$1"); items+=("$2"); states+=("$3"); shift 3; done
+  for i in "${!tags[@]}"; do sz[$i]=$("$UI_SIZEFN" "${tags[$i]}"); done
+  [[ -n ${UI_COLS:-} ]] && IFS='|' read -ra hs <<<"$UI_COLS"
+  while true; do
+    ticked="" sum=0
+    for i in "${!tags[@]}"; do
+      [[ ${states[$i]} == on ]] || continue
+      ticked+="${tags[$i]} "; (( ${sz[$i]:-0} > 0 )) && sum=$(( sum + sz[i] ))
+    done
+    short=0; status=$("${UI_SUMFN:-_ui_sum_plain}" "$sum" "$ticked") || short=1
+    if (( UI_GUI )); then
+      local -a rows=() cols=(--column=tag --column="On" --column="Size")
+      if ((${#hs[@]})); then for k in "${hs[@]}"; do cols+=(--column="$k"); done; else cols+=(--column="Item"); fi
+      for i in "${!tags[@]}"; do
+        rows+=("${tags[$i]}" "$([[ ${states[$i]} == on ]] && echo "✔" || echo "")" "$(fmt_mb "${sz[$i]}")")
+        if ((${#hs[@]})); then
+          local -a fs=(); IFS='|' read -ra fs <<<"${items[$i]}"
+          while (( ${#fs[@]} < ${#hs[@]} )); do fs+=(""); done
+          rows+=("${fs[@]:0:${#hs[@]}}")
+        else rows+=("${items[$i]}"); fi
+      done
+      out=$(_zen --list --title="$title" --text="$(_gtxt "$text
+
+$status
+
+Double-click a line (or select it and press Toggle) to tick / untick it.")" --ok-label="Toggle" --cancel-label="$back" \
+           --extra-button="Next" --extra-button="Select all" --extra-button="Select none" --width=1020 --height=680 \
+           "${cols[@]}" --hide-column=1 --print-column=1 "${rows[@]}"); rc=$?
+      case $out in "Next") rc=3 ;; "Select all") out=__all; rc=0 ;; "Select none") out=__none; rc=0 ;; esac
+      out=${out%%|*}
+    else
+      # no extra button: with one, dialog ignores the ← = Back binding of this menu; Next is a line of the list instead
+      local -a args=(__next ">> Next: go on with these ticks" __all "   Select all" __none "   Select none")
+      for i in "${!tags[@]}"; do
+        d=${items[$i]}
+        if ((${#hs[@]})); then
+          local -a fs=(); IFS='|' read -ra fs <<<"$d"; while (( ${#fs[@]} < 4 )); do fs+=(""); done
+          d=$(printf '%-22.22s %-8s %-16s %s' "${fs[@]:0:4}")
+        fi
+        args+=("${tags[$i]}" "$([[ ${states[$i]} == on ]] && echo "[x]" || echo "[ ]") $(printf '%8s' "$(fmt_mb "${sz[$i]}")")  ${d:0:100}")
+      done
+      out=$(_dlg --colors --title "$title" --ok-label "Select" --cancel-label "$back" \
+            ${cur:+--default-item "$cur"} \
+            --menu "$text\n\n$status\n\nENTER or → = tick / untick (on \">> Next\": go on)   ← = back" 0 0 0 "${args[@]}"); rc=$?
+      [[ $rc == 0 && $out == __next ]] && rc=3
+    fi
+    case $rc in
+      0) case $out in
+           __all)  for i in "${!states[@]}"; do states[$i]=on; done ;;
+           __none) for i in "${!states[@]}"; do states[$i]=off; done ;;
+           "") ;;
+           *) for i in "${!tags[@]}"; do
+                [[ ${tags[$i]} == "$out" ]] || continue
+                [[ ${states[$i]} == on ]] && states[$i]=off || states[$i]=on
+              done ;;
+         esac
+         [[ -n $out ]] && cur=$out ;;
+      3) if (( short )); then
+           ui_yesno "Not enough disk space" "$status\n\nGo on anyway?" "Go on anyway" "Back" defaultno || continue
+         fi
+         for i in "${!tags[@]}"; do [[ ${states[$i]} == on ]] && printf '%s\n' "${tags[$i]}"; done
+         return 0 ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
 # ui_check TITLE TEXT BACK_LABEL  tag item on|off ...   -> prints the ticked tags, one per line
 # "Select all" / "Select none" buttons redraw the list. UI_COLS="Head1|Head2|..." = each item is "f1|f2|..." and is
 # shown as columns (windows) or as one line (text menus).
 ui_check() {
   local title=$1 text=$2 back=$3 k d s rc out i; shift 3
+  [[ -n ${UI_SIZEFN:-} ]] && { _ui_check_sized "$title" "$text" "$back" "$@"; return; }
   local -a tags=() items=() states=()
   while (($#)); do tags+=("$1"); items+=("$2"); states+=("$3"); shift 3; done
   while true; do
@@ -721,6 +804,7 @@ llm|Copy the web_chat_ollama files (chat_web.py, index.html) to ~/llm|on
 keybinds|keybind-menu: searchable Hyprland shortcut menu (SUPER + ALT + K)|on
 pcaliases|pcstatus / pclock / pcunlock: Caelestia screen lock from any terminal or over SSH (fish)|on
 bluetooth|Bluetooth: service, blueman tray applet (autostart), Caelestia shell reload|on
+touch|Touchscreen: touch on the built-in panel, on-screen keyboard, auto-rotation on 2-in-1s (only with a touchscreen)|on
 mcconfig|mc_config: Midnight Commander for games and ROMs|on
 flightdeck|FlightDeck: Hyprland / Caelestia configuration manager (AUR)|on
 gliff|gliff: Hyprland remote desktop over SSH (built from source)|on
@@ -820,6 +904,7 @@ wants_pkg docker            || nowant carbonyl
 wants_pkg python-playwright || nowant playwright
 wants_pkg mc                || nowant mcconfig
 nowant dory qwen4u            # optional: only when you tick them
+udevadm info --export-db 2>/dev/null | grep -q '^E: ID_INPUT_TOUCHSCREEN=1' || nowant touch   # no touchscreen
 deferred_pkgs() { [[ -f $CHOICES ]] && sed -n 's/^defer=//p' "$CHOICES"; return 0; }
 [[ -n $(deferred_pkgs) ]]   || nowant deferred
 RAM_MB=$(awk '/^MemTotal/{print int($2/1024)}' /proc/meminfo)
@@ -942,7 +1027,9 @@ choose_gpu() {   # 0 = chosen (or skipped: GPU_SKIP=1), 1 = Back
          stage=3 ;;
       3) data=$(gpu_data "$c")
          GSEL=(); init_sel "$data" GSEL
-         pick "GPU packages: $c" "$data" GSEL || { stage=1; continue; }
+         size_prep_steps "${ORDER[@]}"; size_prep_pkgs $(cut -d'|' -f1 <<<"$data")
+         UI_SIZEFN=pkg_size UI_SUMFN=gpu_sum pick "GPU packages: $c" "$data" GSEL || { stage=1; continue; }
+         unset 'SIZE_MB[gpu]' 'SIZE_MB[ollamapkg]'      # measured again from these ticks
          GPU_LEGACY=0; [[ $c == nvidia_legacy ]] && GPU_LEGACY=1
          GPU_VENDOR=${c%%_*}; GPU_CLASS=$c
          echo "$GPU_VENDOR" > "$GPU_STATE"
@@ -950,6 +1037,150 @@ choose_gpu() {   # 0 = chosen (or skipped: GPU_SKIP=1), 1 = Back
     esac
   done
 }
+# ── approximate disk space per step: shown in the step menus, with totals per phase and a warning when a partition
+# is too small. Repo packages are measured from pacman's database (installed size of what is missing, dependencies
+# included, plus the download kept in the pacman cache); downloads, builds and images are estimates (Dec 2026).
+declare -A SIZE_MB=()
+SPACE_RESERVE_MB=3072     # kept free on top: snapshots, logs, temporary build files
+declare -A STEP_MB_FIX=(
+  [tailremote]=100 [services]=0 [ollamagpu]=0 [snapper]=60 [refind]=0 [caelestia]=900 [plugins]=50 [keybinds]=5
+  [pcaliases]=0 [touch]=30 [containers]=5000 [carbonyl]=500 [playwright]=250 [llm]=1 [mcconfig]=1500 [flightdeck]=1500
+  [gliff]=1500 [signed]=250 [lsw]=150 [waydroid]=1500 [hype]=1500 [themes100]=8000 [opencode]=150 [menus]=0)
+step_where() {   # which filesystem a step mostly fills: home (downloads and builds in ~) or root (packages, /var)
+  case $1 in themes100|dory|qwen4u|trex|llm|gliff|hype|playwright|mcconfig|flightdeck|opencode) echo home ;; *) echo root ;; esac
+}
+pkgs_mb() {   # pkgs_mb PKG...: MB that installing the missing ones takes (AUR packages: about 500 MB each)
+  local p t=0 n; local -a repo=() names=()
+  for p; do
+    if pacman -Si -- "$p" &>/dev/null; then repo+=("$p"); else inst "$p" || t=$((t + 500)); fi
+  done
+  if ((${#repo[@]})); then
+    mapfile -t names < <(pacman -Sp --needed --print-format '%r/%n' "${repo[@]}" 2>/dev/null | grep / || true)
+    if ((${#names[@]})); then
+      n=$(LC_ALL=C pacman -Si "${names[@]}" 2>/dev/null | awk -F': *' '/^(Download|Installed) Size/ {
+            split($2, a, " "); v = a[1]; u = a[2]
+            s += (u == "GiB") ? v * 1024 : (u == "KiB") ? v / 1024 : (u == "B") ? v / 1048576 : v
+          } END { printf "%d", s + 0.5 }')
+      t=$((t + ${n:-0}))
+    fi
+  fi
+  echo "$t"
+}
+ollama_model_mb() {   # the Q4 downloads on ollama.com (Dec 2026)
+  case $1 in
+    qwen4|qwen4:*) echo 37000 ;;            qwen3.8:27b) echo 17000 ;;    qwen3-coder:30b) echo 19000 ;;
+    qwen2.5-coder:14b) echo 9000 ;;         qwen3.5:9b) echo 6600 ;;      qwen2.5-coder:7b) echo 4700 ;;
+    qwen3:8b) echo 5200 ;;                  qwen3:4b) echo 2600 ;;        qwen2.5-coder:3b) echo 1900 ;;
+    qwen3:1.7b) echo 1400 ;;                ifm/k2-horizon:3.7b) echo 5400 ;;  ifm/k2-horizon:3.7b-q4_K_M) echo 3500 ;;
+    *) echo 5000 ;;
+  esac
+}
+step_mb_calc() {   # step_mb_calc ID: approximate MB the step adds (0 when it is already there)
+  local id=$1 c k d s q b p t=0 have m; local -a pk=() sel=() need=()
+  [[ ${PST[$id]:-} == ok || ${ACTION[$id]:-} == update ]] && { echo 0; return; }   # already there: an update adds ~nothing
+  case $id in
+    gpu|ollamapkg)
+      if ((${#GSEL[@]})); then for k in "${!GSEL[@]}"; do [[ ${GSEL[$k]} == on ]] && pk+=("$k"); done
+      else
+        c=$(gpu_class 2>/dev/null) || { echo 0; return; }
+        while IFS='|' read -r k d s; do [[ -n $k && $s == on ]] && pk+=("$k"); done <<<"$(gpu_data "$c")"
+      fi
+      for k in "${pk[@]}"; do
+        if [[ $k =~ ^(ollama|rocm) ]]; then [[ $id == ollamapkg ]] && sel+=("$k"); else [[ $id == gpu ]] && sel+=("$k"); fi
+      done
+      pkgs_mb "${sel[@]}" ;;
+    essentials) pkgs_mb firefox $OFFICE_PKGS $EARLY_APPS libnotify xdg-utils less ;;
+    deferred)   pkgs_mb $(deferred_pkgs) ;;
+    mousepad)   pkgs_mb mousepad ;;
+    mpv)        pkgs_mb mpv ;;
+    tailscale)  pkgs_mb tailscale ;;
+    bluetooth)  pkgs_mb blueman ;;
+    trex)
+      for k in $TREX_LANGS; do pk+=("tesseract-data-$k"); done
+      t=$(pkgs_mb grim slurp wl-clipboard tesseract zbar python "${pk[@]}")
+      [[ -d $HOME/.local/share/trex/venv ]] || t=$((t + 300))
+      echo "$t" ;;
+    ollama)
+      have=$(timeout 8 ollama list 2>/dev/null | awk 'NR>1{print $1}' || true)
+      for m in $(models) "$AI_HELPER_MODEL"; do
+        grep -qxF -e "$m" -e "$m:latest" <<<"$have" || t=$((t + $(ollama_model_mb "$m")))
+      done
+      echo "$t" ;;
+    dory)
+      b=$(dory_backend); read -r q _ <<<"$(dory_opts "$b")"
+      [[ $q == Q8_0 ]] && t=4400 || t=2600
+      [[ -x $(dory_bin "$b") ]] || t=$((t + 1500))
+      need=(base-devel git cmake openssl curl)
+      [[ $b == rocm:* ]] && need+=(rocminfo hip-runtime-amd rocblas hipblas rocsolver)
+      echo $(( t + $(pkgs_mb "${need[@]}") )) ;;
+    qwen4u)
+      p=$(qwenu_plan); q=${p%%[| ]*}
+      case $q in no) echo 0; return ;; IQ4_XS) t=32000 ;; *) t=25000 ;; esac
+      [[ -s $QWENU_DIR/.archpost-verified ]] && t=0
+      echo $(( t + $(pkgs_mb llama-cpp ggml-vulkan python-huggingface-hub) )) ;;
+    *) echo "${STEP_MB_FIX[$id]:-0}" ;;
+  esac
+}
+size_prep_steps() {   # measures the steps once (a few seconds: pacman reads its database)
+  local id n=0
+  for id; do [[ -n ${SIZE_MB[$id]:-} ]] || n=1; done
+  (( n )) || return 0
+  (( UI_GUI || BACKGROUND )) || { printf 'Estimating the disk space of each step...\n' >/dev/tty; } 2>/dev/null || true
+  for id; do [[ -n ${SIZE_MB[$id]:-} ]] || SIZE_MB[$id]=$(step_mb_calc "$id" 2>/dev/null || echo -1); done
+}
+size_prep_pkgs() { local p; for p; do [[ -n ${SIZE_MB[pkg:$p]:-} ]] || SIZE_MB[pkg:$p]=$(pkgs_mb "$p" 2>/dev/null || echo -1); done; }
+step_size() { echo "${SIZE_MB[$1]:-0}"; }
+pkg_size()  { echo "${SIZE_MB[pkg:$1]:-0}"; }
+fs_dev()      { df --output=source "$1" 2>/dev/null | tail -n1; }
+fs_avail_mb() { local a; a=$(df --output=avail -BM "$1" 2>/dev/null | tail -n1 | tr -dc 0-9); echo "${a:-0}"; }
+space_check() {   # space_check ROOT_MB HOME_MB: free space lines and warnings; 1 = a partition is too small
+  local r=$1 h=$2 fr fh rc=0
+  fr=$(fs_avail_mb /); fh=$(fs_avail_mb "$HOME")
+  if [[ $(fs_dev /) == "$(fs_dev "$HOME")" ]]; then
+    echo "Free: $(fmt_mb "$fr") on / (your home is on the same partition)"
+    if (( r + h > fr - SPACE_RESERVE_MB )); then
+      echo "\Z1\ZbWARNING: not enough space: the ticked steps need about $(fmt_mb $((r + h))), $(fmt_mb "$fr") is free (3 GB should stay free).\Zn"; rc=1
+    fi
+  else
+    echo "Free: $(fmt_mb "$fr") on /, $(fmt_mb "$fh") on /home"
+    (( r > fr - SPACE_RESERVE_MB )) && { echo "\Z1\ZbWARNING: not enough space on /: needs about $(fmt_mb "$r"), $(fmt_mb "$fr") free.\Zn"; rc=1; }
+    (( h > fh - SPACE_RESERVE_MB )) && { echo "\Z1\ZbWARNING: not enough space on /home: needs about $(fmt_mb "$h"), $(fmt_mb "$fh") free.\Zn"; rc=1; }
+  fi
+  return $rc
+}
+steps_sum() {   # UI_SUMFN of the step menus: totals per phase and for all phases, free space
+  local id m p1=0 p2=0 r=0 h=0
+  for id in $2; do
+    m=$(step_size "$id"); (( m > 0 )) || continue
+    if [[ $(phase_of "$id") == 1 ]]; then p1=$((p1 + m)); else p2=$((p2 + m)); fi
+    if [[ $(step_where "$id") == home ]]; then h=$((h + m)); else r=$((r + m)); fi
+  done
+  echo "Ticked, approximate space on disk: Desktop part (phase 1) $(fmt_mb "$p1") · Extras (phase 2) $(fmt_mb "$p2") · all phases $(fmt_mb $((p1 + p2)))"
+  space_check "$r" "$h"
+}
+gpu_sum() {   # UI_SUMFN of the GPU package menu: this menu plus every other ticked step
+  local id m o=0 h=0
+  for id in "${!STEP[@]}"; do
+    [[ ${STEP[$id]} == on && $id != gpu && $id != ollamapkg ]] || continue
+    m=$(step_size "$id"); (( m > 0 )) || continue
+    if [[ $(step_where "$id") == home ]]; then h=$((h + m)); else o=$((o + m)); fi
+  done
+  echo "Ticked here: about $(fmt_mb "$1") · all ticked steps with these packages: about $(fmt_mb $((o + h + $1)))"
+  space_check $((o + $1)) "$h"
+}
+space_report() {   # space_report ID...: before the steps run (also unattended), the menus' check as plain text
+  local id r=0 h=0 m out
+  size_prep_steps "$@"
+  for id; do
+    [[ ${STEP[$id]:-off} == on ]] || continue
+    m=$(step_size "$id"); (( m > 0 )) || continue
+    if [[ $(step_where "$id") == home ]]; then h=$((h + m)); else r=$((r + m)); fi
+  done
+  out=$(space_check "$r" "$h") && return 0
+  printf '%s%s%s\n' "$C_Y" "$(sed -E 's/\\Z[0-7bBuUrRn]//g' <<<"$out")" "$C_0"
+  echo "${C_Y}Steps may fail when the disk fills up: free some space (yay -Sc, docker system prune) or untick the big ones.${C_0}"
+}
+
 pick() {  # pick "Title" "data" ARRAYNAME [BACK_LABEL]: 1 = Back (selection unchanged)
   local title=$1 data=$2; local -n S=$3
   local -a args=(); local k d s out
@@ -966,8 +1197,8 @@ pick() {  # pick "Title" "data" ARRAYNAME [BACK_LABEL]: 1 = Back (selection unch
 # default or in the background (asked at the start).
 # tailscale + tailremote last in phase 1: the login needs you (and Firefox), and TailRemote needs the login.
 # They never block: if you do not log in right away, phase 1 goes on and the login waits for you at the end.
-# bluetooth before keybinds: both append to hypr-user.lua and the keybind-menu loader line must stay the last one
-ORDER1=(gpu services snapper refind caelestia plugins bluetooth keybinds essentials tailscale tailremote pcaliases)
+# bluetooth and touch before keybinds: they append to hypr-user.lua and the keybind-menu loader line must stay the last one
+ORDER1=(gpu services snapper refind caelestia plugins bluetooth touch keybinds essentials tailscale tailremote pcaliases)
 # deferred first: the packages archinstall left for after the first login (Docker before containers, playwright, ...)
 ORDER2=(deferred mousepad trex signed lsw waydroid mpv flightdeck gliff mcconfig hype playwright themes100 containers carbonyl ollamapkg ollamagpu ollama llm opencode dory qwen4u menus)
 ORDER=("${ORDER1[@]}" "${ORDER2[@]}")
@@ -980,7 +1211,7 @@ declare -A TITLE=(
   [caelestia]="Caelestia CLI + desktop shell"    [containers]="Docker containers (Portainer, Open WebUI)"  [carbonyl]="Carbonyl (terminal browser)"  [menus]="Launcher entries"
   [ollama]="Pulling Ollama models"               [playwright]="Playwright browser"
   [llm]="web_chat_ollama scripts -> ~/llm"
-  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [pcaliases]="Screen lock commands (pclock ...)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"  [mousepad]="Mousepad (text editor)"  [signed]="Signed (PDF editor)"  [hype]="Hype (presentations)"  [themes100]="100 Omarchy themes"  [trex]="TRex (OCR and QR)"  [lsw]="LSW (Windows in a VM)"  [waydroid]="Waydroid (Android apps)"  [mpv]="mpv + HDR monitors"
+  [keybinds]="keybind-menu (Hyprland shortcut menu)"  [pcaliases]="Screen lock commands (pclock ...)"  [bluetooth]="Bluetooth service, blueman applet, shell reload"  [touch]="Touchscreen (panel mapping, on-screen keyboard)"  [mcconfig]="Midnight Commander setup (mc_config)"  [flightdeck]="FlightDeck (Hyprland config manager)"  [gliff]="gliff (remote desktop)"  [tailscale]="Tailscale"  [mousepad]="Mousepad (text editor)"  [signed]="Signed (PDF editor)"  [hype]="Hype (presentations)"  [themes100]="100 Omarchy themes"  [trex]="TRex (OCR and QR)"  [lsw]="LSW (Windows in a VM)"  [waydroid]="Waydroid (Android apps)"  [mpv]="mpv + HDR monitors"
   [opencode]="opencode AI CLI"  [refind]="rEFInd options for Arch (refind_linux.conf)"  [dory]="Dory 2.0 (local model, llama.cpp)"  [qwen4u]="Uncensored Qwen 4 (llama.cpp)"                   [plugins]="Caelestia shell plugins")
 
 SEL_ORDER=("${ORDER[@]}")                                  # steps that get a decision now
@@ -1363,6 +1594,77 @@ probe_plugins() {
 keep|Keep $sh (no plugins), skip this step"
   elif [[ -n $sch && $sch != dynamic ]]; then st plugins partial "plugins build installed, colour scheme is '$sch' (not dynamic)"
   else st plugins ok "plugins build installed, no other shell"; fi
+}
+
+# ── touchscreen: the kernel (hid-multitouch, i2c-hid) and libinput already make taps and scrolling work in Hyprland.
+# What is added: touch mapped to the built-in panel (with an external monitor attached, touches would otherwise land
+# on the wrong screen, stretched over all of them), an on-screen keyboard (wvkbd: starts hidden, the launcher entry
+# "On-screen keyboard" shows / hides it), and on 2-in-1s with an accelerometer automatic rotation of the panel and
+# its touch input (iio-sensor-proxy + iio-hyprland).
+has_touch()  { udevadm info --export-db 2>/dev/null | grep -q '^E: ID_INPUT_TOUCHSCREEN=1'; }
+has_accel()  { grep -qsi accel /sys/bus/iio/devices/iio:device*/name; }
+touch_panel() { ls /sys/class/drm 2>/dev/null | grep -oE '(eDP|LVDS|DSI)-[0-9]+' | head -n1 || true; }
+TOUCH_OSK=$HOME/.local/bin/osk-toggle
+probe_touch() {
+  local f=$HOME/.config/caelestia/hypr-user.lua; local -a m=()
+  has_touch || { st touch ok "not needed (no touchscreen found)"; return; }
+  inst wvkbd || m+=(wvkbd)
+  [[ -x $TOUCH_OSK && -f $APPS_DIR/archpost-osk.desktop ]] || m+=("keyboard launcher entry")
+  grep -qs 'archpost: touchscreen' "$f" || m+=("hypr-user.lua touch settings")
+  if has_accel; then inst iio-sensor-proxy || m+=(iio-sensor-proxy); command -v iio-hyprland >/dev/null || m+=(iio-hyprland); fi
+  if ((${#m[@]} >= 3)); then st touch missing "touchscreen found, not set up (${m[*]})"
+  elif ((${#m[@]})); then st touch partial "missing: ${m[*]}"
+  else st touch ok "touch on $(touch_panel), on-screen keyboard$(has_accel && echo ", auto-rotation")"; fi
+}
+step_touch() {
+  local f=$HOME/.config/caelestia/hypr-user.lua p; p=$(touch_panel)
+  has_touch || { echo "No touchscreen found: nothing to do."; exit 0; }
+  echo "Touchscreen found$( [[ -n $p ]] && echo " (built-in panel $p)")."
+  if pacman -Si wvkbd &>/dev/null; then sudo pacman -S --needed --noconfirm wvkbd
+  else yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" wvkbd || echo "   warning: wvkbd could not be installed: no on-screen keyboard."; fi
+  if has_accel; then
+    echo "Accelerometer found: automatic rotation (iio-sensor-proxy + iio-hyprland)."
+    sudo pacman -S --needed --noconfirm iio-sensor-proxy
+    command -v iio-hyprland >/dev/null || yay -S "${YNEED[@]}" "${YAY_OPTS[@]}" iio-hyprland-git \
+      || echo "   warning: iio-hyprland could not be built: no automatic rotation (the rest works)."
+  fi
+  # on-screen keyboard: one command that starts it or shows / hides it (wvkbd: SIGRTMIN toggles)
+  mkdir -p "${TOUCH_OSK%/*}" "$APPS_DIR"
+  cat > "$TOUCH_OSK" <<'OSK'
+#!/bin/sh
+# osk-toggle: show / hide the on-screen keyboard (wvkbd), start it when it is not running
+pkill -RTMIN -x wvkbd-mobintl 2>/dev/null || exec wvkbd-mobintl -L 300
+OSK
+  chmod +x "$TOUCH_OSK"
+  cat > "$APPS_DIR/archpost-osk.desktop" <<DESK
+[Desktop Entry]
+Type=Application
+Name=On-screen keyboard
+Comment=Show or hide the touch keyboard (wvkbd)
+Exec=$TOUCH_OSK
+Icon=input-keyboard
+Categories=Utility;Accessibility;
+DESK
+  if [[ -f $f ]]; then
+    # before the keybind-menu loader line (it must stay last)
+    { echo "-- ── archpost: touchscreen ─────────────────────────────────────────"
+      if [[ -n $p ]]; then
+        echo "-- touches go to the built-in panel, not to all monitors"
+        echo "hl.config({ input = { touchdevice = { enabled = true, output = \"$p\" } } })"
+      fi
+      echo "hl.on(\"hyprland.start\", function()"
+      echo "    hl.exec_cmd(\"wvkbd-mobintl -L 300 --hidden\")   -- on-screen keyboard, hidden until osk-toggle"
+      if has_accel && [[ -n $p ]]; then echo "    hl.exec_cmd(\"iio-hyprland $p\")               -- rotates the panel and its touch input"; fi
+      echo "end)"
+    } | hypr_user_add 'archpost: touchscreen' \
+      && echo "   hypr-user.lua: touch settings present" \
+      || echo "   warning: hypr-user.lua does not parse after the touch lines: check $f"
+    command -v hyprctl >/dev/null && [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] && hyprctl reload >/dev/null 2>&1 || true
+  else
+    echo "   warning: $f not found (run the caelestia step): touch works, but it is not mapped to the panel."
+  fi
+  if [[ -n ${WAYLAND_DISPLAY:-} ]] && ! pgrep -x wvkbd-mobintl >/dev/null; then setsid -f wvkbd-mobintl -L 300 --hidden >/dev/null 2>&1 || true; fi
+  echo "On-screen keyboard: the launcher entry \"On-screen keyboard\" (or osk-toggle) shows / hides it."
 }
 
 probe_bluetooth() {
@@ -1887,7 +2189,8 @@ existing_flow() {
         [[ $det == "$st_w" || $det == "not installed" && $st_w == "not installed" ]] && det=""
         args+=("$id" "${TITLE[$id]//|/-}|$(part_name "$id")|$st_w|$det" "${STEP[$id]}")
       done
-      out=$(UI_COLS="Step|Part|Status|Details" ui_check "Existing system: what should run?" \
+      size_prep_steps "${SEL_ORDER[@]}"
+      out=$(UI_SIZEFN=step_size UI_SUMFN=steps_sum UI_COLS="Step|Part|Status|Details" ui_check "Existing system: what should run?" \
           "Ticked steps run. Part: Desktop = installed first (a usable desktop), Extras = installed after it.\nStatus: installed (tick it to update or reinstall), not installed / incomplete (ticked: will be installed), update available, CONFLICT (you decide next)." "Quit" "${args[@]}") \
         || { ui_yesno "Quit" "Quit without changing anything?" "Quit" "Back" defaultno && exit 0; continue; }
       for id in "${SEL_ORDER[@]}"; do STEP[$id]=off; done
@@ -2000,7 +2303,8 @@ else
   while (( stage <= 5 )); do
     case $stage in
       1) if (( ! EXISTING )); then
-           pick "Post-install steps (the Desktop part runs first, then the Extras)" "$STEP_LIST" STEP "Quit" \
+           size_prep_steps "${ORDER[@]}"
+           UI_SIZEFN=step_size UI_SUMFN=steps_sum pick "Post-install steps (the Desktop part runs first, then the Extras)" "$STEP_LIST" STEP "Quit" \
              || { ui_yesno "Quit" "Quit the post-install?" "Quit" "Back" defaultno && exit 0; continue; }
          fi ;;
       2) if [[ ${STEP[gpu]} == on || ${STEP[ollamapkg]} == on ]]; then
@@ -3911,6 +4215,7 @@ case $PHASE in 1|both) RUN_ORDER=("${ORDER1[@]}"); PH_LABEL="Phase 1 · " ;; 2) 
 ensure_qt_backend || true      # decided once, so no build ever asks which Qt multimedia backend to use
 [[ $PHASE == 2 ]] && new_logdir 2 || new_logdir 1
 ensure_build_speed || true
+if [[ $PHASE == 2 ]]; then space_report "${ORDER2[@]}" || true; else space_report "${ORDER[@]}" || true; fi
 system_update || true
 caelestia_dots_update || true
 (( BACKGROUND )) || ai_helper_start || true
